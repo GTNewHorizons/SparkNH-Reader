@@ -1,10 +1,11 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Run `gtnh-dev tools spark ...` wherever gtnh-devenv-tools lives. Used by the spark-profile Claude Code skill.
+"""Run `nh-workbench tools spark ...` wherever NH Workbench lives. Used by the spark-profile Claude Code skill.
 
-Order: the checkout saved next to this file (--set-checkout PATH), else gtnh-dev on PATH, else the published
-version from GitHub through uvx. Standard library only, so `uv run --no-project spark.py` needs nothing else.
+Order: the checkout saved next to this file (--set-checkout PATH), else nh-workbench (or its old name gtnh-dev) on
+PATH, else the published version from GitHub through uvx. Standard library only, so `uv run --no-project spark.py`
+needs nothing else.
 """
 
 import shutil
@@ -13,30 +14,35 @@ import sys
 from pathlib import Path
 
 SAVED = Path(__file__).resolve().parent / "checkout.txt"
-PUBLISHED = "git+https://github.com/Algent/gtnh-devenv-tools"
+PUBLISHED = "git+https://github.com/Algent/NH-Workbench"
+# Project name in pyproject.toml -> its command. gtnh-devenv-tools is the old name, for checkouts not updated yet.
+COMMANDS = {"nh-workbench": "nh-workbench", "gtnh-devenv-tools": "gtnh-dev"}
 
 
-def is_checkout(path: Path) -> bool:
+def checkout_command(path: Path) -> str | None:
+    """The command of the NH Workbench checkout at path, None when it is not one."""
     try:
-        return 'name = "gtnh-devenv-tools"' in (path / "pyproject.toml").read_text(encoding="utf-8")
+        text = (path / "pyproject.toml").read_text(encoding="utf-8")
     except OSError:
-        return False
+        return None
+    return next((cmd for name, cmd in COMMANDS.items() if f'name = "{name}"' in text), None)
 
 
 def command() -> list[str]:
     if SAVED.is_file():
         checkout = Path(SAVED.read_text(encoding="utf-8").strip())
-        if is_checkout(checkout):
-            return ["uv", "run", "--quiet", "--project", str(checkout), "gtnh-dev"]
+        if cmd := checkout_command(checkout):
+            return ["uv", "run", "--quiet", "--project", str(checkout), cmd]
         print(f"note: the saved checkout {checkout} is gone; set another with --set-checkout PATH", file=sys.stderr)
-    if shutil.which("gtnh-dev"):
-        return ["gtnh-dev"]
+    for cmd in COMMANDS.values():
+        if shutil.which(cmd):
+            return [cmd]
     print(
-        "note: no local gtnh-devenv-tools checkout set, using the published version from GitHub"
+        "note: no local NH Workbench checkout set, using the published version from GitHub"
         " (use a checkout with --set-checkout PATH)",
         file=sys.stderr,
     )
-    return ["uvx", "--quiet", "--from", PUBLISHED, "gtnh-dev"]
+    return ["uvx", "--quiet", "--from", PUBLISHED, "nh-workbench"]
 
 
 def main() -> int:
@@ -46,8 +52,8 @@ def main() -> int:
             print("usage: spark.py --set-checkout PATH", file=sys.stderr)
             return 2
         path = Path(args[1]).expanduser().resolve()
-        if not is_checkout(path):
-            print(f"{path} is not a gtnh-devenv-tools checkout (no matching pyproject.toml)", file=sys.stderr)
+        if not checkout_command(path):
+            print(f"{path} is not an NH Workbench checkout (no matching pyproject.toml)", file=sys.stderr)
             return 2
         SAVED.write_text(str(path), encoding="utf-8")
         print(f"saved: {path}")
