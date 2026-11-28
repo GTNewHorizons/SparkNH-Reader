@@ -457,7 +457,7 @@ class CallTreeModel(QAbstractItemModel):
 
     def mod(self, key: str) -> str:
         if key not in self._mods:
-            self._mods[key] = spark.package_of(key.rpartition(".")[0], self.view.profile.class_sources)
+            self._mods[key] = self.view.mod(key)
         return self._mods[key]
 
     def _fold(self, start: spark.Merged) -> list[spark.Merged]:

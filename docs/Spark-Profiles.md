@@ -104,8 +104,10 @@ what grew, which is how a leak shows.
   - A method stable 12 left unnamed takes the name from the nearest later version (1.8.9, 1.10.2, then 1.12),
     with its id kept: `updateBlocks/func_147456_g`. The 1.7.10 code still calls it `func_147456_g`.
   - A mixin's suffix stays: `renderWorld$surround`.
-- **Mods:** 1.7.10 profiles don't say which mod a class comes from, so the tool ships a table of package prefixes
-  per mod. A package it doesn't know shows as `<package> (package)`.
+- **Mods:** profiles from the GTNH spark build say which mod a class comes from, and which mod's mixin merged a
+  method into another class: its `handler$...` frames in Minecraft's classes count for that mod. Older profiles
+  don't, so the tool ships a table of package prefixes per mod. A package it doesn't know shows as
+  `<package> (package)`.
 - **Own time per mod:** time in libraries (Java, netty, fastutil, guava, LWJGL…) and native code counts for the
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
 - **Pack versions:** recent spark versions list the mods, so the header names GregTech, the NH Coremod, GTNH Lib,

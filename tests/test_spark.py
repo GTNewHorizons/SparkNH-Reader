@@ -40,8 +40,13 @@ def ints(field: int, values: list[int]) -> bytes:
     return blob(field, b"".join(varint(v) for v in values))
 
 
-def frame(cls: str, method: str, times: list[float], children: list[int]) -> bytes:
-    return blob(3, cls) + blob(4, method) + doubles(8, times) + ints(9, children)
+def frame(cls: str, method: str, times: list[float], children: list[int], desc: str = "", line: int = 0) -> bytes:
+    out = blob(3, cls) + blob(4, method) + doubles(8, times) + ints(9, children)
+    return out + (num(6, line) if line else b"") + (blob(7, desc) if desc else b"")
+
+
+def str_map(field: int, pairs: dict[str, str]) -> bytes:
+    return b"".join(blob(field, blob(1, k) + blob(2, v)) for k, v in pairs.items())
 
 
 def window(wid: int, start: int, mspt_max: float) -> bytes:
@@ -78,9 +83,9 @@ def heap_bytes(entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0)
 START = 1_795_000_000_000
 
 
-def profile_bytes() -> bytes:
+def profile_bytes(frames: list[bytes] | None = None, sources: bytes = b"") -> bytes:
     # Main.run -> Mod.tick -> Mod.helper -> Mod.tick (recursion), and Main.run -> World.tick -> Mod.tick
-    frames = [
+    frames = frames or [
         frame("x.Main", "run", [10, 10], [1, 2]),
         frame("a.Mod", "tick", [6, 2], [3]),
         frame("net.minecraft.World", "tick", [3, 7], [4]),
@@ -104,7 +109,7 @@ def profile_bytes() -> bytes:
     meta = blob(1, creator) + num(2, START) + num(3, 4000) + blob(5, aggregator) + blob(7, platform)
     meta += blob(8, stats) + blob(9, system) + num(11, START + 120_000) + num(12, 2400)
     windows = window(100, START, 900.0) + window(101, START + 60_000, 120.0)
-    return blob(1, meta) + blob(2, thread) + ints(6, [100, 101]) + windows
+    return blob(1, meta) + blob(2, thread) + sources + ints(6, [100, 101]) + windows
 
 
 @pytest.fixture
@@ -276,6 +281,33 @@ def test_unnamed_methods_take_later_names_and_keep_mixin_suffixes(monkeypatch):
     assert [f.method for f in p.threads[0].frames[:2]] == ["renderWorld$surround$1", "updateBlocks/func_147456_g"]
     line = " 3.5%  1.1s  WorldServer.updateBlocks/func_147456_g  (own 3.5%)"
     assert spark.method_on_line(line) == "WorldServer.updateBlocks/func_147456_g"  # Enter, t and c still work
+
+
+def test_methods_merged_by_mixins_count_for_the_mixins_mod(monkeypatch):
+    monkeypatch.setattr(spark, "mod_packages", lambda: {})
+    ci = "(Lorg/spongepowered/asm/mixin/injection/callback/CallbackInfo;)V"
+    frames = [
+        frame("net.minecraft.World", "tick", [20, 20], [1, 2, 4]),
+        frame("net.minecraft.World", "handler$zza000$onTick", [8, 8], [], desc=ci),  # async-profiler: descriptor
+        frame("net.minecraft.Entity", "handler$zzb000$move", [6, 6], [3], line=42),  # java sampler: line only
+        frame("net.minecraft.Entity", "moveEntity", [2, 2], [], line=40),  # same class, not merged
+        frame("a.Mod", "tick", [4, 4], [], desc="()V"),
+    ]
+    sources = str_map(3, {"a.Mod": "modA"})
+    sources += str_map(4, {f"net.minecraft.World;handler$zza000$onTick;{ci}": "angelica"})
+    sources += str_map(5, {"net.minecraft.Entity;42": "hodgepodge"})
+    p = spark.parse(profile_bytes(frames, sources))
+    assert [f.source for f in p.threads[0].frames] == ["", "angelica", "hodgepodge", "", ""]
+    view = spark.View(p, p.threads[0])
+    assert view.owners() == ["minecraft", "angelica", "hodgepodge", "minecraft", "modA"]
+    assert view.mod("net.minecraft.World.handler$zza000$onTick") == "angelica"
+    assert view.mod("net.minecraft.World.tick") == "minecraft"
+    text = spark.summary(p, "abc", min_pct=1)
+    assert "[angelica] World.handler$zza000$onTick" in text and "[hodgepodge] Entity.handler$zzb000$move" in text
+    assert "[modA] Mod.tick" in text
+
+    old = spark.parse(profile_bytes(frames, str_map(3, {"a.Mod": "modA"})))  # spark builds without the maps
+    assert spark.View(old, old.threads[0]).owners() == ["minecraft"] * 4 + ["modA"]
 
 
 def test_call_paths_name_the_mods(monkeypatch):

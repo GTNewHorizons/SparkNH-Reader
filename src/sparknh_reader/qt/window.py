@@ -102,10 +102,9 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> D
     owners: dict[str, str] = {}
 
     def mod(key: str) -> str:
-        cls = key.rpartition(".")[0]
-        if cls not in owners:
-            owners[cls] = spark.package_of(cls, p.class_sources)
-        return owners[cls]
+        if key not in owners:
+            owners[key] = view.mod(key)
+        return owners[key]
 
     methods = [(k, mod(k), own.get(k, 0.0), t) for k, t in total.items() if t > 0]
     top: dict[str, tuple[str, float]] = {}

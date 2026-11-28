@@ -140,6 +140,7 @@ class Frame:
     line: int
     times: list[float]  # per time window
     children: list[int]
+    source: str = ""  # the mod whose mixin merged this method into the class, when spark reports it
 
     @property
     def key(self) -> str:
@@ -237,6 +238,8 @@ class Profile:
     vm_args: str = ""
     mods: dict[str, str] = field(default_factory=dict)  # name -> version, when the platform reports them
     class_sources: dict[str, str] = field(default_factory=dict)  # class -> mod, when the platform reports them
+    method_sources: dict[str, str] = field(default_factory=dict)  # "class;method;descriptor" -> mod (mixins)
+    line_sources: dict[str, str] = field(default_factory=dict)  # "class;line" -> mod (mixins)
     threads: list[Thread] = field(default_factory=list)
     windows: list[Window] = field(default_factory=list)  # in the order the frame times use
     names: str = ""  # "mcp" when func_ names were made readable, "raw" when that was not possible
@@ -368,9 +371,14 @@ def parse(data: bytes) -> Profile:
         vm_args=java.str(4),
         mods={name: s.str(2) for name, s in meta.msg_map(13).items()},
         class_sources=root.str_map(3),
+        method_sources=root.str_map(4),
+        line_sources=root.str_map(5),
     )
     for t in root.msgs(2):
-        frames = [Frame(hidden_class(f.str(3)), f.str(4), f.int(6), f.doubles(8), f.ints(9)) for f in t.msgs(3)]
+        frames = [
+            Frame(hidden_class(f.str(3)), f.str(4), f.int(6), f.doubles(8), f.ints(9), _frame_source(p, f))
+            for f in t.msgs(3)
+        ]
         p.threads.append(Thread(t.str(1), frames, t.ints(5), t.doubles(4)))
     stats_by_id = root.msg_map(7, int_keys=True)
     for wid in root.ints(6):
@@ -382,6 +390,14 @@ def parse(data: bytes) -> Profile:
             )
         )  # fmt: skip
     return p
+
+
+def _frame_source(p: Profile, f: "_Msg") -> str:
+    """The mod spark credits a method to (a mixin that merged it), keyed by the names as sampled."""
+    cls, method, desc, line = f.str(3), f.str(4), f.str(7), f.int(6)
+    if desc and (mod := p.method_sources.get(f"{cls};{method};{desc}")):
+        return mod
+    return p.line_sources.get(f"{cls};{line}", "") if line else ""
 
 
 # --- loading -----------------------------------------------------------------------------------------
@@ -758,6 +774,11 @@ class View:
             for c in f.children:
                 self.parent[c] = i
         self._owners: list[str] | None = None
+        self._merged = {f.key: f.source for f in thread.frames if f.source}
+
+    def mod(self, key: str) -> str:
+        """Who a Class.method belongs to: the mod whose mixin merged it, else the class's owner."""
+        return self._merged.get(key) or package_of(key.rpartition(".")[0], self.profile.class_sources)
 
     def own(self, i: int) -> float:
         return max(0.0, self.total[i] - sum(self.total[c] for c in self.thread.frames[i].children))
@@ -779,7 +800,7 @@ class View:
             stack: list[tuple[int, str | None, str | None]] = [(r, None, None) for r in self.thread.roots]
             while stack:
                 i, mod_above, game_above = stack.pop()
-                label = package_of(frames[i].cls, sources)
+                label = frames[i].source or package_of(frames[i].cls, sources)
                 if label in _CHARGED:
                     out[i] = mod_above or game_above or label
                 else:
@@ -1087,7 +1108,7 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
 
     def mod(key: str) -> str:
         if key not in mods:
-            mods[key] = package_of(key.rpartition(".")[0], p.class_sources)
+            mods[key] = view.mod(key)
         return mods[key]
 
     def name(key: str, before: str) -> str:
@@ -1158,7 +1179,7 @@ def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> lis
     lines.append("\n### Most total time (including what it calls), mods only")
     shown = 0
     for key, value in sorted(view.total_by_method().items(), key=lambda kv: -kv[1]):
-        if package_of(key.rpartition(".")[0], p.class_sources) in NOT_MODS:
+        if view.mod(key) in NOT_MODS:
             continue
         lines.append(f"{_pct(value, view.whole)}  {key}")
         shown += 1
