@@ -190,15 +190,24 @@ class ChunkEntities:
 
 
 @dataclass
+class Series:
+    """One of spark's metrics, recorded every 10 s for up to the hour before the upload; oldest first."""
+
+    times: list[int]  # epoch ms
+    values: list[float]
+
+
+@dataclass
 class Profile:
     platform: str = ""
     platform_version: str = ""
     minecraft: str = ""
-    spark_version: int = 0
+    spark_version: str = ""  # "1.10.142", or "data format 2" from builds that only send that
     start: int = 0  # epoch ms
     end: int = 0
     interval_us: int = 0
-    allocation: bool = False  # sampled allocations (bytes) instead of execution time (ms)
+    mode: str = "execution"  # or "allocation" (bytes allocated) or "lock" (ms waited for locks)
+    health: bool = False  # a health report (/spark health upload): statistics and metrics, no threads
     ticked: bool = False  # only ticks over a threshold were kept
     tick_threshold_ms: float = 0
     included_ticks: int = 0
@@ -212,6 +221,8 @@ class Profile:
     heap_max: int = 0
     old_gen_live: int = 0  # the old generation right after the last GC: roughly what memory is really needed
     non_heap: int = 0
+    allocation_rate: float = 0  # bytes per second, over the last minute
+    ping: float = 0  # the players' median ping over the last 15 minutes, ms
     gc: dict[str, Gc] = field(default_factory=dict)  # during the profile
     gc_since_start: dict[str, Gc] = field(default_factory=dict)
     uptime_ms: int = 0
@@ -242,11 +253,20 @@ class Profile:
     line_sources: dict[str, str] = field(default_factory=dict)  # "class;line" -> mod (mixins)
     threads: list[Thread] = field(default_factory=list)
     windows: list[Window] = field(default_factory=list)  # in the order the frame times use
+    metrics: dict[str, Series] = field(default_factory=dict)  # name in _METRIC_FIELDS -> series, when spark sends them
     names: str = ""  # "mcp" when func_ names were made readable, "raw" when that was not possible
 
     @property
     def duration_ms(self) -> int:
         return max(0, self.end - self.start)
+
+    @property
+    def allocation(self) -> bool:
+        return self.mode == "allocation"
+
+    @property
+    def lock(self) -> bool:
+        return self.mode == "lock"
 
 
 @dataclass
@@ -263,7 +283,7 @@ class Heap:
     platform: str = ""
     platform_version: str = ""
     minecraft: str = ""
-    spark_version: int = 0
+    spark_version: str = ""
     heap_used: int = 0
     heap_total: int = 0
     heap_max: int = 0
@@ -272,6 +292,7 @@ class Heap:
     generated: int = 0  # epoch ms, when it was taken
     uptime_ms: int = 0  # how long the game had been running then
     entries: list[HeapEntry] = field(default_factory=list)
+    metrics: dict[str, Series] = field(default_factory=dict)
 
     @property
     def size(self) -> int:
@@ -303,77 +324,126 @@ def _old_gen_live(memory: "_Msg") -> int:
     return 0
 
 
+_MODES = {1: "allocation", 2: "lock"}
+
+
+def _series(m: "_Msg", read: Callable[[object], float], packed: bool) -> Series:
+    times, t = [], m.int(1)
+    for delta in m.ints(2):
+        t += delta
+        times.append(t)
+    values = [read(v) for v in (m.doubles(3) if packed else m.msgs(3))]
+    return Series(times[: len(values)], values[: len(times)])
+
+
+_METRIC_FIELDS: list[tuple[str, int, Callable[[object], float] | None]] = [
+    ("tps", 1, None),
+    ("tick median", 2, lambda v: v.double(4)),  # ms, over 10 s
+    ("tick max", 2, lambda v: v.double(2)),
+    ("cpu game", 3, None),  # fraction of all cores
+    ("cpu machine", 4, None),
+    ("heap used", 5, lambda v: v.int(1)),
+    ("non-heap used", 6, lambda v: v.int(1)),
+    ("allocation", 7, None),  # bytes per second
+    ("players", 8, lambda v: v.int(1)),
+    ("entities", 8, lambda v: v.int(2)),
+    ("tile entities", 8, lambda v: v.int(3)),
+    ("chunks", 8, lambda v: v.int(4)),
+    ("ping", 9, lambda v: v.double(4)),  # the players' median, ms
+]
+
+
+def _metrics(m: "_Msg") -> dict[str, Series]:
+    out = {}
+    for name, n, read in _METRIC_FIELDS:
+        if n in m.raw:
+            s = _series(m.msg(n), read or float, read is None)
+            if s.values and any(v >= 0 for v in s.values):  # -1: not counted on this platform
+                out[name] = s
+    return out
+
+
+def _version(platform: "_Msg") -> str:
+    """spark's version; older builds only send the number of their data format."""
+    version = platform.str(9)
+    if version:
+        return f"v{version}" if version[:1].isdigit() else version
+    return f"data format {platform.int(7)}" if platform.int(7) else ""
+
+
+def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sources: list["_Msg"]) -> None:
+    """What every kind of upload says about the game and the machine (sampler and health metadata alike)."""
+    mspt, mspt_5m = stats.msg(5).msg(1), stats.msg(5).msg(2)
+    tps, world, memory = stats.msg(4), stats.msg(8), stats.msg(1)
+    cpu, java, osm = system.msg(1), system.msg(6), system.msg(5)
+    p.platform, p.platform_version, p.minecraft = platform.str(2), platform.str(3), platform.str(4)
+    p.spark_version = _version(platform)
+    p.client = platform.int(1) == 1
+    p.tps = (tps.double(1), tps.double(2), tps.double(3))
+    p.mspt = {k: mspt.double(n) for k, n in (("mean", 1), ("max", 2), ("median", 4), ("p95", 5))}
+    p.mspt_5m = {k: mspt_5m.double(n) for k, n in (("mean", 1), ("max", 2), ("median", 4), ("p95", 5))}
+    p.heap_used, p.heap_total, p.heap_max = memory.msg(1).int(1), memory.msg(1).int(2), memory.msg(1).int(4)
+    p.old_gen_live = _old_gen_live(memory)
+    p.non_heap = memory.msg(2).int(1)
+    p.allocation_rate = memory.msg(4).double(1)
+    p.ping = stats.msg(6).msg(1).double(4)
+    p.gc = _gcs(stats, 2)
+    p.gc_since_start = _gcs(system, 3)
+    p.uptime_ms = stats.int(3) or system.int(7)
+    p.players = stats.int(7)
+    p.entities = world.int(1)
+    p.entity_counts = _entity_counts(world.msgs(2))
+    p.world_entities = {w.str(1): w.int(2) for w in world.msgs(3)}
+    p.chunks = [
+        ChunkEntities(w.str(1), c.int(1), c.int(2), c.int(3), _entity_counts(c.msgs(4)))
+        for w in world.msgs(3)
+        for r in w.msgs(3)
+        for c in r.msgs(2)
+    ]
+    p.cpu_model, p.cpu_threads = cpu.str(4), cpu.int(1)
+    p.cpu_process = (cpu.msg(2).double(1), cpu.msg(2).double(2))
+    p.cpu_system = (cpu.msg(3).double(1), cpu.msg(3).double(2))
+    p.ram_used, p.ram_total = system.msg(2).msg(1).int(1), system.msg(2).msg(1).int(2)
+    p.swap_used, p.swap_total = system.msg(2).msg(2).int(1), system.msg(2).msg(2).int(2)
+    p.disk_used, p.disk_total = system.msg(4).int(1), system.msg(4).int(2)
+    p.jvm = system.msg(9).str(1)
+    p.os = " ".join(x for x in (osm.str(2), osm.str(3), osm.str(1)) if x)
+    p.java = " ".join(x for x in (java.str(1), java.str(2)) if x)
+    p.vm_args = java.str(4)
+    # Minecraft, Forge, FML and MCP come as mods too, marked built in.
+    p.mods = {e.str(1): e.msg(2).str(2) for e in sources if not e.msg(2).int(5)}
+
+
+def _window(wid: int, w: "_Msg") -> Window:
+    return Window(
+        wid, w.int(11), w.int(13), w.int(1), w.double(4), w.double(5), w.double(6), w.double(2),
+        w.int(7), w.int(8), w.int(9), w.int(10),
+    )  # fmt: skip
+
+
 def parse(data: bytes) -> Profile:
     root = _Msg(data)
     if 1 not in root.raw or 2 not in root.raw:
-        raise ProfileError("not a spark sampler profile (heap dumps and health reports are not supported)")
+        raise ProfileError("not a spark sampler profile")
     meta = root.msg(1)
-    platform = meta.msg(7)
     agg = meta.msg(5)
-    stats = meta.msg(8)
-    system = meta.msg(9)
-    mspt, mspt_5m = stats.msg(5).msg(1), stats.msg(5).msg(2)
-    tps = stats.msg(4)
-    world = stats.msg(8)
-    cpu = system.msg(1)
-    java = system.msg(6)
-    osm = system.msg(5)
     p = Profile(
-        platform=platform.str(2),
-        platform_version=platform.str(3),
-        minecraft=platform.str(4),
-        spark_version=platform.int(7),
         start=meta.int(2),
         end=meta.int(11),
         interval_us=meta.int(3),
-        allocation=meta.int(15) == 1,
+        mode=_MODES.get(meta.int(15), "execution"),
         ticked=agg.int(1) == 1,
         tick_threshold_ms=agg.int(3) / 1000,
         included_ticks=agg.int(4),
         ticks=meta.int(12),
         comment=meta.str(6),
-        tps=(tps.double(1), tps.double(2), tps.double(3)),
-        mspt={k: mspt.double(n) for k, n in (("mean", 1), ("max", 2), ("median", 4), ("p95", 5))},
-        mspt_5m={k: mspt_5m.double(n) for k, n in (("mean", 1), ("max", 2), ("median", 4), ("p95", 5))},
-        heap_used=stats.msg(1).msg(1).int(1),
-        heap_total=stats.msg(1).msg(1).int(2),
-        heap_max=stats.msg(1).msg(1).int(4),
-        old_gen_live=_old_gen_live(stats.msg(1)),
-        non_heap=stats.msg(1).msg(2).int(1),
-        gc=_gcs(stats, 2),
-        gc_since_start=_gcs(system, 3),
-        uptime_ms=stats.int(3) or system.int(7),
-        client=platform.int(1) == 1,
         engine="async" if meta.int(16) == 1 else "java",
-        players=stats.int(7),
-        entities=world.int(1),
-        entity_counts=_entity_counts(world.msgs(2)),
-        world_entities={w.str(1): w.int(2) for w in world.msgs(3)},
-        chunks=[
-            ChunkEntities(w.str(1), c.int(1), c.int(2), c.int(3), _entity_counts(c.msgs(4)))
-            for w in world.msgs(3)
-            for r in w.msgs(3)
-            for c in r.msgs(2)
-        ],
-        cpu_model=cpu.str(4),
-        cpu_threads=cpu.int(1),
-        cpu_process=(cpu.msg(2).double(1), cpu.msg(2).double(2)),
-        cpu_system=(cpu.msg(3).double(1), cpu.msg(3).double(2)),
-        ram_used=system.msg(2).msg(1).int(1),
-        ram_total=system.msg(2).msg(1).int(2),
-        swap_used=system.msg(2).msg(2).int(1),
-        swap_total=system.msg(2).msg(2).int(2),
-        disk_used=system.msg(4).int(1),
-        disk_total=system.msg(4).int(2),
-        jvm=system.msg(9).str(1),
-        os=" ".join(x for x in (osm.str(2), osm.str(3), osm.str(1)) if x),
-        java=" ".join(x for x in (java.str(1), java.str(2)) if x),
-        vm_args=java.str(4),
-        mods={name: s.str(2) for name, s in meta.msg_map(13).items()},
         class_sources=root.str_map(3),
         method_sources=root.str_map(4),
         line_sources=root.str_map(5),
+        metrics=_metrics(meta.msg(18)),
     )
+    _statistics(p, meta.msg(7), meta.msg(8), meta.msg(9), meta.msgs(13))
     for t in root.msgs(2):
         frames = [
             Frame(hidden_class(f.str(3)), f.str(4), f.int(6), f.doubles(8), f.ints(9), _frame_source(p, f))
@@ -381,14 +451,20 @@ def parse(data: bytes) -> Profile:
         ]
         p.threads.append(Thread(t.str(1), frames, t.ints(5), t.doubles(4)))
     stats_by_id = root.msg_map(7, int_keys=True)
-    for wid in root.ints(6):
-        w = stats_by_id.get(wid) or _Msg(b"")
-        p.windows.append(
-            Window(
-                wid, w.int(11), w.int(13), w.int(1), w.double(4), w.double(5), w.double(6), w.double(2),
-                w.int(7), w.int(8), w.int(9), w.int(10),
-            )
-        )  # fmt: skip
+    p.windows = [_window(wid, stats_by_id.get(wid) or _Msg(b"")) for wid in root.ints(6)]
+    return p
+
+
+def parse_health(data: bytes) -> Profile:
+    """A health report (/spark health upload): a Profile without threads, `end` the time it was taken."""
+    root = _Msg(data)
+    meta = root.msg(1)
+    taken = meta.int(5)
+    windows = sorted(root.msg_map(2, int_keys=True).items())
+    p = Profile(health=True, end=taken, metrics=_metrics(meta.msg(9)))
+    _statistics(p, meta.msg(2), meta.msg(3), meta.msg(4), meta.msgs(7))
+    p.windows = [_window(wid, w) for wid, w in windows]
+    p.start = min((w.start for w in p.windows if w.start), default=taken)
     return p
 
 
@@ -412,15 +488,25 @@ def code_of(source: str) -> str | None:
 
 
 def kind_of(data: bytes) -> str:
-    """ "heap" or "sampler", from the data itself (a downloaded file does not say)."""
-    entries = _Msg(data).raw.get(2)
-    if not entries or entries[0][0] != 2:
-        raise ProfileError("not a spark profile or heap summary")
+    """ "heap", "sampler" or "health", from the data itself (a downloaded file does not say)."""
+    root = _Msg(data)
+    entries = root.raw.get(2)
+    if not entries:
+        # A health report taken while no profiler ran has no minutes; its metadata starts with the platform.
+        meta = root.raw.get(1)
+        if meta and meta[0][0] == 2 and (platform := _Msg(meta[0][1]).raw.get(2)) and platform[0][0] == 2:
+            return "health"
+        raise ProfileError("not a spark profile, heap summary or health report")
+    if entries[0][0] != 2:
+        raise ProfileError("not a spark profile, heap summary or health report")
     first = _Msg(entries[0][1])
-    # A heap entry starts with numbers (size is field 3); a profile's thread has its frames as field 3.
+    # A heap entry starts with numbers (size is field 3); a profile's thread has its frames as field 3;
+    # a health report's minute is a map entry: its id, then the minute's statistics as field 2.
     if 3 in first.raw:
         return "heap" if first.raw[3][0][0] == 0 else "sampler"
-    return "heap" if 2 in first.raw else "sampler"
+    if 2 in first.raw:
+        return "health" if first.raw[2][0][0] == 2 else "heap"
+    return "sampler"
 
 
 def parse_heap(data: bytes) -> Heap:
@@ -431,7 +517,7 @@ def parse_heap(data: bytes) -> Heap:
         platform=platform.str(2),
         platform_version=platform.str(3),
         minecraft=platform.str(4),
-        spark_version=platform.int(7),
+        spark_version=_version(platform),
         heap_used=stats.msg(1).msg(1).int(1),
         heap_total=stats.msg(1).msg(1).int(2),
         heap_max=stats.msg(1).msg(1).int(4),
@@ -440,6 +526,7 @@ def parse_heap(data: bytes) -> Heap:
         generated=meta.int(5),
         uptime_ms=stats.int(3),
         entries=_merged_entries(root.msgs(2)),
+        metrics=_metrics(meta.msg(9)),
     )
 
 
@@ -488,10 +575,13 @@ def _merged_entries(rows: list["_Msg"]) -> list[HeapEntry]:
 
 
 def parse_upload(data: bytes) -> "Profile | Heap":
-    return parse_heap(data) if kind_of(data) == "heap" else readable(parse(data))
+    kind = kind_of(data)
+    if kind == "heap":
+        return parse_heap(data)
+    return parse_health(data) if kind == "health" else readable(parse(data))
 
 
-_EXTENSIONS = {"sampler": ".sparkprofile", "heap": ".sparkheap"}
+_EXTENSIONS = {"sampler": ".sparkprofile", "heap": ".sparkheap", "health": ".sparkhealth"}
 
 
 @dataclass(frozen=True)
@@ -499,7 +589,7 @@ class Saved:
     """A downloaded profile or heap summary in the cache, for the lists of saved ones."""
 
     path: Path
-    kind: str  # "profile" or "heap summary"
+    kind: str  # "profile", "heap summary" or "health report"
     recorded: int  # epoch ms; 0 when the file does not say
     length_ms: int  # how long the profile ran; 0 for a heap summary
     downloaded: float  # epoch s
@@ -507,7 +597,8 @@ class Saved:
 
 @cache
 def _saved(path: Path, mtime: float) -> Saved:
-    kind = "heap summary" if path.suffix == _EXTENSIONS["heap"] else "profile"
+    kinds = {_EXTENSIONS["heap"]: "heap summary", _EXTENSIONS["health"]: "health report"}
+    kind = kinds.get(path.suffix, "profile")
     recorded = length = 0
     try:
         meta = _Msg(path.read_bytes()).msg(1)  # only the top level is decoded: cheap even for big profiles
@@ -559,7 +650,7 @@ def when_text(epoch_s: float) -> str:
 def saved_profiles() -> list[Path]:
     try:
         folder = cache_dir() / "spark"
-        files = [*folder.glob("*.sparkprofile"), *folder.glob("*.sparkheap")]
+        files = [file for ext in _EXTENSIONS.values() for file in folder.glob(f"*{ext}")]
     except OSError:
         return []
     return sorted(files, key=lambda p: p.stat().st_mtime, reverse=True)[:RECENT_SAVED]
@@ -593,13 +684,16 @@ def load_profile(source: str, refresh: bool = False) -> tuple[Profile, str]:
     upload, name = load(source, refresh)
     if not isinstance(upload, Profile):
         raise ProfileError(f"{name} is a heap summary: it has no call tree (summary and compare read it)")
+    if upload.health:
+        raise ProfileError(f"{name} is a health report: it has no call tree (summary reads it)")
     return upload, name
 
 
 def load_heap(source: str, refresh: bool = False) -> tuple[Heap, str]:
     upload, name = load(source, refresh)
     if not isinstance(upload, Heap):
-        raise ProfileError(f"{name} is a CPU profile, not a heap summary (/spark heapsummary)")
+        what = "a health report" if upload.health else "a CPU profile"
+        raise ProfileError(f"{name} is {what}, not a heap summary (/spark heapsummary)")
     return upload, name
 
 
@@ -669,8 +763,8 @@ def _download(code: str) -> bytes:
         raise ProfileError(f"{code}: {'not found (expired?)' if e.code == 404 else f'HTTP {e.code}'}") from e
     except (urllib.error.URLError, OSError) as e:
         raise ProfileError(f"{code}: download failed: {e}") from e
-    if "sampler" not in kind and "heap" not in kind:
-        raise ProfileError(f"{code} is neither a profile nor a heap summary ({kind or 'unknown type'})")
+    if not any(word in kind for word in _EXTENSIONS):
+        raise ProfileError(f"{code} is not a profile, heap summary or health report ({kind or 'unknown type'})")
     return data
 
 
@@ -931,6 +1025,12 @@ def amount(profile: Profile, value: float) -> str:
     return bytes_text(value) if profile.allocation else span_text(value)
 
 
+def sampling_text(p: Profile) -> str:
+    """ "every 4 ms with async-profiler" and the like."""
+    what = {"allocation": "allocations", "lock": "lock waits"}.get(p.mode, f"every {p.interval_us / 1000:g} ms")
+    return what + {"async": " with async-profiler", "java": " with spark's Java sampler"}.get(p.engine, "")
+
+
 def short_name(key: str) -> str:
     """Class.method without the package, to keep trees narrow."""
     cls, _, method = key.rpartition(".")
@@ -944,14 +1044,24 @@ def header(p: Profile, name: str) -> list[str]:
     mc = f", Minecraft {p.minecraft}" if p.minecraft else ""
     hybrid = hybrid_server(p)
     on = f" with {hybrid} (Bukkit on Forge)" if hybrid else ""
-    lines = [f"# spark profile {name}: {p.platform} {p.platform_version}{on}{mc}, spark v{p.spark_version}"]
-    what = "allocations" if p.allocation else f"every {p.interval_us / 1000:g} ms"
-    what += {"async": " with async-profiler", "java": " with spark's Java sampler"}.get(p.engine, "")
-    names = {
-        "mcp": "; method names from MCP (name/func_...: a name from a later MCP version, func_... in 1.7.10 code)",
-        "raw": "; func_ names left as is (MCP mappings unavailable)",
-    }
-    lines.append(f"Recorded {when} for {span_text(p.duration_ms)}, sampling {what}{names.get(p.names, '')}")
+    kind = "health report" if p.health else "profile"
+    spark_version = f", spark {p.spark_version}" if p.spark_version else ""
+    lines = [f"# spark {kind} {name}: {p.platform} {p.platform_version}{on}{mc}{spark_version}"]
+    if p.health:
+        taken = datetime.fromtimestamp(p.end / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC") if p.end else "?"
+        lines.append(f"Taken {taken}: statistics and the last hour's metrics, no call tree")
+    else:
+        names = {
+            "mcp": "; method names from MCP (name/func_...: a name from a later MCP version, func_... in 1.7.10 code)",
+            "raw": "; func_ names left as is (MCP mappings unavailable)",
+        }
+        recorded = f"Recorded {when} for {span_text(p.duration_ms)}"
+        lines.append(f"{recorded}, sampling {sampling_text(p)}{names.get(p.names, '')}")
+    if p.lock:
+        lines.append(
+            "Mode: lock waits. Times are how long threads waited to get a lock (synchronized, ReentrantLock),"
+            " not CPU time: the methods are where they waited"
+        )
     if p.ticked:
         lines.append(
             f"Mode: only ticks over {p.tick_threshold_ms:g} ms were kept ({p.included_ticks} of {p.ticks} ticks)."
@@ -972,6 +1082,8 @@ def header(p: Profile, name: str) -> list[str]:
         if five.get("median"):
             server += f", {five['median']:.1f} / {five['p95']:.1f} / {five['max']:.0f} (last 5 min)"
         server += f"; players {p.players}"
+        if p.ping:
+            server += f", median ping {p.ping:.0f} ms"
         if p.entities:
             server += f"; entities {p.entities}"
         if p.uptime_ms:
@@ -985,6 +1097,8 @@ def header(p: Profile, name: str) -> list[str]:
         memory.append(f"old gen after the last GC {bytes_text(p.old_gen_live)}")
     if p.non_heap:
         memory.append(f"non-heap {bytes_text(p.non_heap)}")
+    if p.allocation_rate:
+        memory.append(f"allocating {bytes_text(p.allocation_rate)}/s (last min)")
     if _gc_text(p.gc):
         memory.append(f"GC during the profile {_gc_text(p.gc)}")
     if _gc_text(p.gc_since_start):
@@ -1069,6 +1183,151 @@ def timeline(p: Profile, worst: int = 5) -> list[str]:
         counts = (getattr(w, attr) for attr, _ in columns)
         lines.append(row + "".join(f"  {str(n) if n >= 0 else '?':>8}" for n in counts))
     return lines
+
+
+def point_time(t: int, start: int, end: int, what: str) -> str:
+    """When a metric point was taken: into the profile, or how long before it (or before the report)."""
+    if start and t >= start:
+        return f"at {span_text(t - start)}"
+    return f"{span_text((start or end) - t)} before {what}"
+
+
+def heap_growth(metrics: dict[str, Series]) -> tuple[float, float, int] | None:
+    """The heap's low point (right after a GC) in the first and the last 10 minutes, and the minutes between."""
+    heap = metrics.get("heap used")
+    if not heap or heap.times[-1] - heap.times[0] < 25 * 60_000:
+        return None
+    first = [v for t, v in zip(heap.times, heap.values, strict=True) if t < heap.times[0] + 10 * 60_000]
+    last = [v for t, v in zip(heap.times, heap.values, strict=True) if t > heap.times[-1] - 10 * 60_000]
+    return min(first), min(last), (heap.times[-1] - heap.times[0]) // 60_000
+
+
+def _peak(s: Series, lowest: bool = False) -> tuple[int, float]:
+    return (min if lowest else max)(zip(s.times, s.values, strict=True), key=lambda tv: tv[1])
+
+
+def last_hour(
+    metrics: dict[str, Series], start: int, end: int, what: str, client: bool = False, heap_max: int = 0
+) -> list[str]:
+    """spark's metrics (every 10 s, up to an hour) in a few lines: what happened before and while it recorded."""
+    if not metrics:
+        return []
+    first = min(s.times[0] for s in metrics.values())
+    last = max(s.times[-1] for s in metrics.values())
+    since = f", from {span_text(start - first)} before {what}" if start and first < start else ""
+    lines = [f"\n## The last hour (spark's metrics every 10 s, over {span_text(last - first)}{since})"]
+
+    def at(t: int) -> str:
+        return point_time(t, start, end, what)
+
+    def middle(s: Series) -> float:
+        values = sorted(s.values)
+        return values[len(values) // 2]
+
+    def typical(s: Series, fmt: Callable[[float], str], peak: str = "peak") -> str:
+        """ "typical X, peak Y <when>"; the peak only when it stands out."""
+        t, top = _peak(s)
+        text = f"typical {fmt(middle(s))}"
+        return text + (f", {peak} {fmt(top)} {at(t)}" if top > 1.1 * middle(s) else "")
+
+    def percent(v: float) -> str:
+        return f"{100 * v:.0f}%"
+
+    m = metrics
+    if (tps := m.get("tps")) and not client:
+        t, low = _peak(tps, lowest=True)
+        if low >= 19.5:
+            lines.append(f"TPS: full speed throughout (never under {low:.1f})")
+        else:
+            under = sum(1 for v in tps.values if v < 18)
+            slow = f"; under 18 for about {span_text(under * 10_000)}" if under else ""
+            lines.append(f"TPS: typical {middle(tps):.1f}, lowest {low:.1f} {at(t)}{slow}")
+    if tick := m.get("tick median"):
+        text = f"Tick time (10 s medians): {typical(tick, _ms, 'worst')}"
+        if slowest := m.get("tick max"):
+            t, top = _peak(slowest)
+            text += f"; slowest tick {_ms(top)} {at(t)}"
+        lines.append(text)
+    if cpu := m.get("cpu game"):
+        text = f"CPU: the game {typical(cpu, percent)}"
+        if machine := m.get("cpu machine"):
+            text += f"; the machine {typical(machine, percent)}"
+        lines.append(text)
+    if heap := m.get("heap used"):
+        of = f" of {bytes_text(heap_max)} max" if heap_max else ""
+        text = f"Heap used: {bytes_text(heap.values[0])} -> {bytes_text(heap.values[-1])}{of}"
+        if growth := heap_growth(m):
+            low_first, low_last, _ = growth
+            text += f"; low point (after GCs) {bytes_text(low_first)} in the first 10 min"
+            text += f", {bytes_text(low_last)} in the last"
+        if non_heap := m.get("non-heap used"):
+            text += f"; non-heap {bytes_text(non_heap.values[0])} -> {bytes_text(non_heap.values[-1])}"
+        lines.append(text)
+    if alloc := m.get("allocation"):
+        lines.append(f"Allocation per second: {typical(alloc, bytes_text)}")
+    counts = []
+    for name in ("players", "entities", "tile entities", "chunks"):
+        if s := m.get(name):
+            a, b, most = int(s.values[0]), int(s.values[-1]), int(max(s.values))
+            counts.append(f"{name} {b}" if a == b == most else f"{name} {a} -> {b} (most {most})")
+    if counts:
+        lines.append(f"World: {'; '.join(counts)}")
+    if ping := m.get("ping"):
+        lines.append(f"Ping (the players' median): {typical(ping, lambda v: f'{v:.0f} ms', 'worst')}")
+    return lines
+
+
+STARTUP_MS = 5 * 60_000
+
+
+def _metric_findings(p: Profile, warn: list[str], info: list[str]) -> None:
+    """Lag the profile itself did not catch, and memory that keeps filling, from the last hour's metrics."""
+    m, what = p.metrics, "the report" if p.health else "the profile"
+    start = 0 if p.health else p.start
+    loading = p.end - p.uptime_ms + STARTUP_MS if p.uptime_ms else 0  # slow ticks then are the worlds loading
+
+    def earlier(name: str) -> Series | None:
+        s = m.get(name)
+        if not s:
+            return None
+        kept = [(t, v) for t, v in zip(s.times, s.values, strict=True) if (not start or t < start) and t >= loading]
+        return Series([t for t, _ in kept], [v for _, v in kept]) if kept else None
+
+    windows = [w for w in p.windows if w.ticks]
+    calm = p.health or (all(w.tps >= 18 for w in windows) and all(w.mspt_max < 1000 for w in windows))
+    tps = earlier("tps")
+    if tps and calm and not p.client:
+        t, low = _peak(tps, lowest=True)
+        if low < 18:
+            missed = "" if p.health else ", while the profile saw none of it: record while it lags"
+            warn.append(f"TPS fell to {low:.1f} {point_time(t, start, p.end, what)}{missed}")
+    slowest = earlier("tick max")
+    if slowest and calm:
+        t, top = _peak(slowest)
+        if top >= 1000:
+            game = "client" if p.client else "server"
+            warn.append(f"A tick took {_ms(top)} {point_time(t, start, p.end, what)}: the {game} froze")
+    growth = heap_growth(m)
+    if growth and growth[1] - growth[0] >= max(GIB, 0.15 * p.heap_max):
+        low_first, low_last, minutes = growth
+        info.append(
+            f"The heap's low point (after GCs) rose from {bytes_text(low_first)} to {bytes_text(low_last)} in"
+            f" {minutes} min: memory is filling up (more loaded, or a leak: compare two /spark heapsummary)"
+        )
+
+
+def _lock_findings(p: Profile, view: "View", warn: list[str], info: list[str]) -> None:
+    thread, waited = view.thread.name.lower(), view.whole
+    if not p.duration_ms or not waited:
+        return
+    share = waited / p.duration_ms
+    mods = {m: v for m, v in view.own_by_package().items() if m not in NOT_MODS}
+    where = f"; waiting in {top_mods_text(mods, waited)}" if top_mods_text(mods, waited) else ""
+    text = f"The {thread} waited {span_text(waited)} for locks in {span_text(p.duration_ms)} ({100 * share:.0f}%)"
+    if share >= 0.05 and thread in ("server thread", "client thread"):
+        warn.append(f"{text}: ticks stall while it waits{where}")
+    else:
+        info.append(f"{text}{where}")
 
 
 def counts_text(counts: dict[str, int], n: int) -> str:
@@ -1171,7 +1430,7 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
 
 def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> list[str]:
     p, t = view.profile, view.thread
-    unit = "allocated" if p.allocation else "sampled"
+    unit = {"allocation": "allocated", "lock": "waited for locks"}.get(p.mode, "sampled")
     lines = [f"\n## Thread {t.name}: {amount(p, view.whole)} {unit}, {len(t.frames)} frames"]
     lines.append("\n### Most own time (spent in the method itself, not in what it calls)")
     for key, value in sorted(view.own_by_method().items(), key=lambda kv: -kv[1])[:top_n]:
@@ -1386,8 +1645,10 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
         info.append(f"The {thread} waits {_pct(idle, whole).strip()} of the time between ticks (headroom)")
 
 
-def findings(p: Profile, view: View) -> list[Finding]:
-    """What stands out for a GTNH server or client, by rules of thumb: problems first, then notes."""
+def findings(p: Profile, view: View | None) -> list[Finding]:
+    """What stands out for a GTNH server or client, by rules of thumb: problems first, then notes.
+
+    view is None for a health report, which has no threads."""
     warn: list[str] = []
     info: list[str] = []
     game = "client" if p.client else "server"
@@ -1423,6 +1684,7 @@ def findings(p: Profile, view: View) -> list[Finding]:
         warn.append(f"Median tick {p.mspt['median']:.0f} ms: over the 50 ms a tick may take, so TPS is below 20")
     elif p.mspt.get("p95", 0) >= 50:
         info.append(f"1 tick in 20 takes over 50 ms (p95 {p.mspt['p95']:.0f} ms): short stutters")
+    _metric_findings(p, warn, info)
 
     during = any(g.collections for g in p.gc.values())
     for gc_name, g in (p.gc if during else p.gc_since_start).items():
@@ -1462,13 +1724,15 @@ def findings(p: Profile, view: View) -> list[Finding]:
     if p.disk_total and p.disk_total - p.disk_used < 10e9:
         warn.append(f"Only {bytes_text(p.disk_total - p.disk_used)} free on the disk: saves and backups may fail")
     hybrid = hybrid_server(p)
-    if hybrid:
+    if hybrid and view:
         share = sum(v for mod, v in view.own_by_package().items() if mod in HYBRID) / view.whole
         info.append(f"{hybrid} (Bukkit on Forge): its code and Bukkit's take {100 * share:.1f}% of the server thread")
     elif any(word.startswith("1.8") for word in p.java.split()):  # a Bukkit on Forge server runs only on Java 8
         info.append("Java 8: GTNH runs better on Java 17 or newer")
 
-    if not p.allocation:
+    if view and p.lock:
+        _lock_findings(p, view, warn, info)
+    elif view and not p.allocation:
         _thread_findings(p, view, warn, info)
 
     busiest = max(p.chunks, key=lambda c: c.total, default=None)
@@ -1494,8 +1758,13 @@ def summary(
     p: Profile, name: str, thread: str | None = None, windows: list[int] | None = None, top_n: int = 15,
     min_pct: float = 1.0, max_lines: int = 60,
 ) -> str:  # fmt: skip
+    if p.health:
+        hour = last_hour(p.metrics, 0, p.end, "the report", p.client, p.heap_max)
+        found = findings_lines(findings(p, None))
+        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p))
+    hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
     view = View(p, pick_thread(p, thread), windows)
-    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + entities(p)
+    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + hour + entities(p)
     threads = busiest_threads(p)
     if len(threads) > 1:
         weights = [(t, sum(t.times)) for t in threads]
@@ -1544,7 +1813,8 @@ def heap_owner(cls: str) -> str:
 
 def heap_header(h: Heap, name: str, what: str = "heap summary") -> list[str]:
     mc = f", Minecraft {h.minecraft}" if h.minecraft else ""
-    lines = [f"# spark {what} {name}: {h.platform} {h.platform_version}{mc}, spark v{h.spark_version}"]
+    spark_version = f", spark {h.spark_version}" if h.spark_version else ""
+    lines = [f"# spark {what} {name}: {h.platform} {h.platform_version}{mc}{spark_version}"]
     memory = []
     if h.heap_total:
         heap = f"heap {bytes_text(h.heap_used)} used, {bytes_text(h.heap_total)} allocated"
@@ -1570,6 +1840,7 @@ def heap_report(h: Heap, name: str, top_n: int = 25) -> str:
     lines = heap_header(h, name)
     objects = sum(e.instances for e in h.entries)
     lines.append(f"Live objects: {objects:,} in {len(h.entries):,} classes, {bytes_text(h.size)}")
+    lines += last_hour(h.metrics, 0, h.generated, "the summary", heap_max=h.heap_max)
     lines.append(f"\n## Biggest classes (of {len(h.entries):,})")
     lines.append(f"{'size':>8}  {'share':>6}  {'objects':>11}  class  [mod]")
     for e in sorted(h.entries, key=lambda e: -e.size)[:top_n]:

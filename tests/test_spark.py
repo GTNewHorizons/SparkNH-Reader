@@ -119,7 +119,7 @@ def profile() -> spark.Profile:
 
 def test_parse_reads_metadata_and_frames(profile):
     p = profile
-    assert (p.platform, p.minecraft, p.spark_version) == ("Forge", "1.7.10", 2)
+    assert (p.platform, p.minecraft, p.spark_version) == ("Forge", "1.7.10", "data format 2")
     assert p.ticked and p.tick_threshold_ms == 200 and p.included_ticks == 34 and p.ticks == 2400
     assert p.tps == (14.7, 18.7, 19.5) and p.mspt["p95"] == 35.2 and p.mspt["max"] == 900
     assert p.heap_total == 3_000_000_000 and p.duration_ms == 120_000 and p.interval_us == 4000
@@ -542,3 +542,144 @@ def test_an_opis_run_during_the_profile_is_told():
     assert any(f.startswith(told) for f in found)
     starting = profile(1)  # a sample as a run starts: no run going on
     assert not any("Opis" in f.text for f in spark.findings(starting, spark.View(starting, starting.threads[0])))
+
+
+# --- what the GTNH spark build adds: version, ping, allocation rate, built-in mods, lock mode, metrics, health ---
+
+
+def rolling(median: float, top: float) -> bytes:
+    return dbl(1, median) + dbl(2, top) + dbl(4, median) + dbl(5, top)
+
+
+def series(start: int, values: list, step: int = 10_000) -> bytes:
+    deltas = ints(2, [0] + [step] * (len(values) - 1))
+    if values and isinstance(values[0], float):
+        return num(1, start) + deltas + doubles(3, values)
+    return num(1, start) + deltas + b"".join(blob(3, v) for v in values)
+
+
+def metrics_bytes(start: int, n: int, low_tps_at: int = -1, heap_to: int = 2 * 2**30) -> bytes:
+    heap_from = 2 * 2**30
+    tps = [12.0 if i == low_tps_at else 20.0 for i in range(n)]
+    ticks = [rolling(25.0, 1500.0 if i == low_tps_at else 60.0) for i in range(n)]
+    heap = [num(1, heap_from + (heap_to - heap_from) * i // max(1, n - 1)) + num(4, 8 * 2**30) for i in range(n)]
+    world = [num(1, 2) + num(2, 1000 + i) + num(3, 5000) + num(4, 400) for i in range(n)]
+    out = blob(1, series(start, tps)) + blob(2, series(start, ticks)) + blob(3, series(start, [0.3] * n))
+    out += blob(5, series(start, heap)) + blob(7, series(start, [5e8] * n)) + blob(8, series(start, world))
+    return out + blob(9, series(start, [rolling(45.0, 80.0)] * n))
+
+
+def gtnh_meta() -> tuple[bytes, bytes, bytes]:
+    """Platform, statistics and system as the GTNH build sends them: its version, ping and allocation rate."""
+    platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
+    platform += blob(9, "1.0.3")
+    memory = blob(1, num(1, 3 * 2**30) + num(2, 6 * 2**30) + num(4, 8 * 2**30)) + blob(4, dbl(1, 400 * 2**20))
+    stats = blob(1, memory) + blob(4, dbl(1, 19.9)) + blob(6, blob(1, rolling(52.0, 300.0))) + num(7, 2)
+    return platform, stats, blob(1, num(1, 8))
+
+
+def mods(field: int) -> bytes:
+    out = blob(field, blob(1, "gregtech") + blob(2, blob(1, "GregTech") + blob(2, "5.09.55.36")))
+    return out + blob(field, blob(1, "minecraft") + blob(2, blob(1, "Minecraft") + blob(2, "1.7.10") + num(5, 1)))
+
+
+def gtnh_profile(mode: int = 0, metrics: bytes = b"") -> bytes:
+    platform, stats, system = gtnh_meta()
+    frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
+    thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
+    meta = num(2, START) + num(3, 10) + blob(7, platform) + blob(8, stats) + blob(9, system)
+    meta += num(11, START + 120_000) + mods(13) + num(15, mode) + num(16, 1)
+    meta += blob(18, metrics) if metrics else b""
+    windows = window(100, START, 60.0) + window(101, START + 60_000, 70.0)
+    return blob(1, meta) + blob(2, thread) + ints(6, [100, 101]) + windows
+
+
+def test_what_the_gtnh_build_adds():
+    p = spark.parse(gtnh_profile())
+    assert p.spark_version == "v1.0.3" and p.mods == {"gregtech": "5.09.55.36"}  # Minecraft is built in
+    assert p.ping == 52 and p.allocation_rate == 400 * 2**20 and p.mode == "execution" and not p.metrics
+    text = "\n".join(spark.header(p, "abc"))
+    assert "spark v1.0.3" in text and "median ping 52 ms" in text and "allocating 400 MB/s" in text
+    assert "Mods reported: 1; GregTech 5.09.55.36" in text
+
+
+def test_lock_profile():
+    p = spark.parse(gtnh_profile(mode=2))
+    assert p.lock and not p.allocation
+    text = spark.summary(p, "abc")
+    assert "sampling lock waits with async-profiler" in text and "Mode: lock waits" in text
+    assert "Server thread: 12.0s waited for locks" in text
+    found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
+    assert any(f.startswith("The server thread waited 12.0s for locks in 2m00s (10%): ticks stall") for f in found)
+    assert not any("headroom" in f for f in found)
+
+
+def test_metrics_of_the_last_hour():
+    begin = START - 30 * 60_000  # half an hour before the profile, to its end
+    n = 32 * 6 + 1
+    p = spark.parse(gtnh_profile(metrics=metrics_bytes(begin, n, low_tps_at=12, heap_to=5 * 2**30)))
+    assert set(p.metrics) >= {"tps", "tick median", "tick max", "cpu game", "heap used", "entities", "ping"}
+    assert "players" in p.metrics and "cpu machine" not in p.metrics
+    tps = p.metrics["tps"]
+    assert tps.times[0] == begin and tps.times[-1] == begin + (n - 1) * 10_000 and tps.values[12] == 12.0
+    text = spark.summary(p, "abc")
+    hour = text.split("## The last hour")[1].split("\n## ")[0]
+    assert "from 30m00s before the profile" in hour
+    assert "TPS: typical 20.0, lowest 12.0 28m00s before the profile; under 18 for about 10.0s" in hour
+    assert "slowest tick 1.5 s 28m00s before the profile" in hour
+    assert "Heap used: 2.0 GB -> 5.0 GB of 8.0 GB max" in hour and "World: players 2; entities 1000 -> 1192" in hour
+    assert "Ping (the players' median): typical 45 ms" in hour
+    found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
+    assert "TPS fell to 12.0 28m00s before the profile, while the profile saw none of it: record while it lags" in found
+    assert "A tick took 1.5 s 28m00s before the profile: the server froze" in found
+    assert any(f.startswith("The heap's low point (after GCs) rose from 2.0 GB to") for f in found)
+    calm = spark.parse(gtnh_profile(metrics=metrics_bytes(begin, n)))
+    assert not any("TPS fell" in f.text or "heap's low" in f.text for f in spark.findings(calm, None))
+    p.uptime_ms = 33 * 60_000  # up since just before the slow tick: the worlds were loading
+    assert not any("TPS fell" in f.text or "froze" in f.text for f in spark.findings(p, None))
+
+
+TAKEN = START + 3_600_000
+
+
+def health_bytes(windows: bool = True) -> bytes:
+    platform, stats, system = gtnh_meta()
+    meta = blob(2, platform) + blob(3, stats) + blob(4, system) + num(5, TAKEN) + mods(7)
+    meta += blob(9, metrics_bytes(TAKEN - 3_000_000, 300, low_tps_at=100))
+    minutes = b""
+    if windows:
+        for wid, tps, ago in ((7, 19.5, 120_000), (8, 19.9, 60_000)):
+            stats = num(1, 1200) + dbl(4, tps) + dbl(5, 30.0) + dbl(6, 80.0) + num(11, TAKEN - ago) + num(13, 60_000)
+            minutes += blob(2, num(1, wid) + blob(2, stats))
+    return blob(1, meta) + minutes
+
+
+def test_health_report(tmp_path):
+    for data in (health_bytes(), health_bytes(windows=False)):
+        assert spark.kind_of(data) == "health"
+    p = spark.parse_upload(health_bytes())
+    assert isinstance(p, spark.Profile) and p.health and not p.threads and [w.id for w in p.windows] == [7, 8]
+    text = spark.summary(p, "abc")
+    assert text.startswith("# spark health report abc: Forge 10.13.4.1614, Minecraft 1.7.10, spark v1.0.3")
+    assert "statistics and the last hour's metrics, no call tree" in text and "## Worst minutes" in text
+    assert "TPS fell to 12.0 33m20s before the report" in text and "lowest 12.0 33m20s before the report" in text
+    file = tmp_path / "abc.sparkhealth"
+    file.write_bytes(health_bytes())
+    with pytest.raises(spark.ProfileError, match="health report"):
+        spark.load_profile(str(file))
+    with pytest.raises(spark.ProfileError, match="health report"):
+        spark.load_heap(str(file))
+    assert spark.saved_info(file).kind == "health report" and spark.saved_info(file).recorded == TAKEN
+    bare = spark.parse_upload(health_bytes(windows=False))
+    assert not bare.windows and "## Worst minutes" not in spark.summary(bare, "abc")
+
+
+def test_heap_summary_with_metrics():
+    platform, stats, _ = gtnh_meta()
+    meta = blob(2, platform) + blob(3, stats) + num(5, START) + blob(9, metrics_bytes(START - 600_000, 61))
+    rows = b"".join(
+        blob(2, num(1, i) + num(2, n) + num(3, size) + blob(4, cls)) for i, (cls, n, size) in enumerate(HEAP_A)
+    )
+    heap = spark.parse_heap(blob(1, meta) + rows)
+    assert heap.spark_version == "v1.0.3" and "heap used" in heap.metrics
+    assert "## The last hour (spark's metrics every 10 s, over 10m00s)" in spark.heap_report(heap, "abc")

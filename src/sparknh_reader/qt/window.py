@@ -50,6 +50,7 @@ from .gui_spark_widgets import (
     Card,
     Findings,
     Ink,
+    MetricsChart,
     PartsBar,
     ReportHighlighter,
     Timeline,
@@ -88,15 +89,17 @@ def _plain(event) -> bool:
 class Digest:
     """What the tabs show for one thread and set of minutes, worked out off the Qt thread."""
 
-    view: spark.View
+    view: spark.View | None  # None for a health report: it has no threads
     findings: list[spark.Finding]
     parts: dict[str, tuple[float, dict[str, float]]]
     methods: list[tuple[str, str, float, float]]  # key, mod, own, total
     mods: list[tuple[str, float, str]]  # mod, own, its method with the most own time
-    tree: spark.Merged
+    tree: spark.Merged | None
 
 
 def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> Digest:
+    if not p.threads:
+        return Digest(None, spark.findings(p, None), {}, [], [], None)
     view = spark.View(p, spark.pick_thread(p, thread), windows)
     own, total = view.own_by_method(), view.total_by_method()
     owners: dict[str, str] = {}
@@ -382,6 +385,8 @@ class SparkWindow(QWidget):
         self.parts = PartsBar(self.ink)
         self.timeline = Timeline(self.ink)
         self.timeline.picked.connect(lambda wid: self.set_scope(windows=None if wid is None else [wid]))
+        self.metrics_title = _heading("The last hour")
+        self.metrics = MetricsChart(self.ink)
         self.machine = QLabel()
         self.machine.setWordWrap(True)
         self.machine.setTextFormat(Qt.TextFormat.RichText)
@@ -399,6 +404,8 @@ class SparkWindow(QWidget):
         column.addWidget(self.parts)
         column.addWidget(_heading("Each minute"))
         column.addWidget(self.timeline)
+        column.addWidget(self.metrics_title)
+        column.addWidget(self.metrics)
         column.addWidget(_heading("Machine and Java"))
         column.addWidget(self.machine)
         column.addStretch(1)
@@ -531,15 +538,16 @@ class SparkWindow(QWidget):
     def _enable(self) -> None:
         """Only the tabs and buttons that make sense for what is loaded."""
         profile, heap = self.profile is not None, self.heap is not None
+        threads = profile and bool(self.profile.threads)  # a health report has none
         shown = {
-            "overview": profile, "calls": profile, "methods": profile, "mods": profile,
+            "overview": profile, "calls": threads, "methods": threads, "mods": threads,
             "entities": profile and bool(self.profile.entities), "heap": heap, "report": profile or heap,
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
         self._enable_report_buttons()
-        self.threads.setVisible(profile)  # a heap summary has no threads
-        self.thread_label.setVisible(profile)
+        self.threads.setVisible(threads)
+        self.thread_label.setVisible(threads)
         self.copy_button.setEnabled(profile or heap)
         self.all_minutes.setVisible(bool(self.windows))
         self.minute.setVisible(profile)
@@ -769,9 +777,10 @@ class SparkWindow(QWidget):
         self._enable()
         self.minute.setText(self._minute_text())
         self._show_overview(p, found)
-        self.show_tree(self.focus)
-        self._show_methods(found)
-        self._show_mods(found)
+        if found.view is not None:
+            self.show_tree(self.focus)
+            self._show_methods(found)
+            self._show_mods(found)
         self._show_entities(p)
 
     def _minute_text(self) -> str:
@@ -804,6 +813,12 @@ class SparkWindow(QWidget):
         )
         mc = f"Minecraft {p.minecraft}" if p.minecraft else ""
         recorded = f"recorded {when} for {spark.span_text(p.duration_ms)}"
+        if p.health:
+            taken = datetime.fromtimestamp(p.end / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC") if p.end else "?"
+            recorded = f"health report taken {taken}"
+        elif p.lock:
+            lock = "lock waits: how long threads waited to get a lock, not CPU time"
+            mode = f"{mode}; {lock}" if mode else lock
         parts = [self.name_, f"{p.platform} {p.platform_version}".strip(), mc, recorded, mode]
         parts += spark.key_mods(p)
         if p.comment:
@@ -813,6 +828,12 @@ class SparkWindow(QWidget):
         self.findings.show_findings(found.findings)
         self._fill_parts(p, found)
         self.timeline.set_profile(p, self.windows)
+        start, what = (0, "the report") if p.health else (p.start, "the profile")
+        self.metrics.set_metrics(p.metrics, start, p.end, what, p.client)
+        self.metrics_title.setVisible(bool(self.metrics.charts))
+        self.metrics.setVisible(bool(self.metrics.charts))
+        shaded = "" if p.health else "; the profile shaded"
+        self.metrics_title.setText(f"The last hour (spark's metrics every 10 s{shaded})")
         self.machine.setText(self._machine_html(p))
 
     def _fill_cards(self, p: spark.Profile) -> None:
@@ -869,6 +890,8 @@ class SparkWindow(QWidget):
             detail = f"used of {spark.bytes_text(limit)} max; {spark.bytes_text(p.heap_total)} allocated"
             if p.old_gen_live:
                 detail += f", {spark.bytes_text(p.old_gen_live)} after the last GC"
+            if p.allocation_rate:
+                detail += f"; allocating {spark.bytes_text(p.allocation_rate)}/s"
             c["heap"].set(spark.bytes_text(p.heap_used), detail, state, label)
         else:
             c["heap"].set("-", "not reported")
@@ -892,7 +915,8 @@ class SparkWindow(QWidget):
         chunks = last.chunks if last else -1
         if players >= 0:
             loaded = f", {chunks} chunks loaded" if chunks >= 0 else ""
-            c["world"].set(f"{players} player{'s' if players != 1 else ''}", f"{entities} entities{loaded}")
+            ping = f", median ping {p.ping:.0f} ms" if p.ping else ""
+            c["world"].set(f"{players} player{'s' if players != 1 else ''}", f"{entities} entities{loaded}{ping}")
         else:  # a client reports no players or entities of its own
             c["world"].set(f"{chunks} chunks" if chunks >= 0 else "-", "loaded" if chunks >= 0 else "not reported")
 
@@ -904,6 +928,11 @@ class SparkWindow(QWidget):
         return (WARN, "behind") if tps >= 15 else (BAD, "far behind")
 
     def _fill_parts(self, p: spark.Profile, found: Digest) -> None:
+        shown_parts = found.view is not None and p.mode == "execution"
+        self.parts.setVisible(shown_parts)
+        self.parts_title.setVisible(shown_parts)
+        if found.view is None:
+            return
         view, whole = found.view, found.view.whole
         thread = view.thread.name.lower()
         self.parts_title.setText(f"Where the {thread} goes" + (" (slow ticks only)" if p.ticked else ""))
@@ -923,8 +952,6 @@ class SparkWindow(QWidget):
         if other >= whole * 0.005:
             shown.append(("other work", other / whole, "\nTicking worlds, players, events and the rest", -1))
         self.parts.set_parts(shown + idle)
-        self.parts.setVisible(not p.allocation)
-        self.parts_title.setVisible(not p.allocation)
 
     def _machine_html(self, p: spark.Profile) -> str:
         rows = []
@@ -944,9 +971,10 @@ class SparkWindow(QWidget):
             rows.append(("Non-heap", spark.bytes_text(p.non_heap)))
         if p.uptime_ms:
             rows.append(("Up for", spark.span_text(p.uptime_ms)))
-        engine = {"async": "async-profiler", "java": "spark's Java sampler"}.get(p.engine, "")
-        what = "allocations" if p.allocation else f"every {p.interval_us / 1000:g} ms"
-        rows.append(("Sampling", f"{what}" + (f" with {engine}" if engine else "")))
+        if not p.health:
+            rows.append(("Sampling", spark.sampling_text(p)))
+        if p.spark_version:
+            rows.append(("spark", p.spark_version))
         if p.vm_args:
             args = [a for a in p.vm_args.split() if not a.startswith(("--add-opens", "--add-exports"))]
             rows.append(("JVM args", " ".join(args)))
@@ -1124,7 +1152,7 @@ class SparkWindow(QWidget):
 
     def show_tree(self, focus: tuple[str, bool] | None) -> None:
         found = self.digest
-        if found is None:
+        if found is None or found.view is None:
             return
         view = found.view
         if focus is None:
@@ -1255,6 +1283,8 @@ class SparkWindow(QWidget):
             where.append(f"minute {', '.join(map(str, self.windows))}")
         if self.heap is not None:
             view = f"compared with {self.other[1]}" if self.other else "heap summary"
+        elif self.profile is not None and self.profile.health:
+            view = "health report"
         elif self.method is None:
             view = "summary"
         else:

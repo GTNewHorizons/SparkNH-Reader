@@ -19,7 +19,7 @@ nh-workbench tools spark compare EARLIER LATER                      # two heap s
 
 | Tab | What it shows |
 |---|---|
-| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, with a coloured stripe when one looks wrong. The findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute, the machine and Java. Click a minute in the chart to show only that minute in every tab. |
+| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, with a coloured stripe when one looks wrong. The findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute, small charts of the last hour (when spark sends its metrics), the machine and Java. Click a minute in the chart to show only that minute in every tab. |
 | Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
 | Methods, Mods | Sortable, filterable tables of own and total time. Double click a mod to list its methods. |
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
@@ -57,7 +57,7 @@ The report and these keys (the defaults: change them in Settings > Keys, in eith
 | `--min`, `--lines` | How much of the call tree to show |
 | `--refresh` | Download again instead of using the saved copy |
 
-A link, a code, or a downloaded `.sparkprofile` / `.sparkheap` file all work. Downloads are kept in the cache
+A link, a code, or a downloaded `.sparkprofile` / `.sparkheap` / `.sparkhealth` file all work. Downloads are kept in the cache
 folder under `spark`. The name and UUID of whoever recorded the profile are left out of every report.
 
 ## Reading a report
@@ -68,23 +68,37 @@ In order, a summary has:
    changes what the percentages mean), TPS and tick times, memory and GC, the machine, Java and JVM arguments.
 2. **Findings:** what stands out (below).
 3. **Worst minutes**, with an id that works with `--window`.
-4. **Entities** by type, by world, and the busiest chunks with their block coordinates.
-5. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
+4. **The last hour**, when spark sends its metrics (GTNH's spark build does): TPS, tick time, CPU, heap,
+   allocation, players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before
+   the profile started.
+5. **Entities** by type, by world, and the busiest chunks with their block coordinates.
+6. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
+
+A lock profile (`/spark profiler start --lock`) says so in its Mode line: its times are how long threads waited
+to get a lock, not CPU time.
 
 ### Findings
 
 Rules of thumb for GTNH: `[warn]` for problems, `[info]` for notes.
 
 - **Ticks:** frozen ticks; when they recur, the command that records only those. Low TPS, also worked out from
-  the ticks the profile counted. Autosaves long enough to stutter.
+  the ticks the profile counted. Autosaves long enough to stutter. Low TPS or a frozen tick in the hour before
+  the profile that the profile itself did not catch (the first 5 minutes after the start are left out).
+- **Locks:** in a lock profile, how long the main thread waited for locks, and in which mods.
 - **Where the time goes:** entities, tile entities, world generation, chunk loading, lighting, saving, backups and
   network, with the mods behind each. On a client also rendering, client ticks and waiting for the GPU. Work set
   off inside other work counts for the inner kind: world generation set off by a packet is world generation.
 - **Headroom:** how long the main thread waits, between ticks on a server, for the next frame on a client.
-- **Memory:** long GC pauses (a single one at world load is only a note), a small heap, a nearly full one.
+- **Memory:** long GC pauses (a single one at world load is only a note), a small heap, a nearly full one, a
+  heap whose low point after GCs keeps rising over the last hour.
 - **Machine:** 32-bit Java, few CPU threads, swap in use while RAM is full, little disk space left.
 - **Mods and setup:** a mod taking a large share by itself, an entity pile-up in one chunk, Thermos (or another
   Bukkit on Forge server) and its share, and an Opis profiling run going on while spark recorded.
+
+### Health reports
+
+`/spark health upload` gives a health report: the same statistics, the last hour's metrics and, when a profiler
+ran, its minutes, but no threads. `summary` reads it; the call tree commands and tabs don't apply.
 
 ### Heap summaries
 

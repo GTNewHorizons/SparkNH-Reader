@@ -403,6 +403,139 @@ class Timeline(QWidget):
             self.picked.emit(None if self.selected == {wid} else wid)
 
 
+# The metrics charted, in this order: name in spark's metrics, title, how a value reads.
+CHARTS: list[tuple[str, str, Callable[[float], str]]] = [
+    ("tps", "TPS", lambda v: f"{v:.1f}"),
+    ("tick median", "Tick time (10 s median)", lambda v: f"{v:.0f} ms" if v < 1000 else f"{v / 1000:.1f} s"),
+    ("cpu game", "CPU, the game", lambda v: f"{100 * v:.0f}%"),
+    ("heap used", "Heap used", spark.bytes_text),
+    ("allocation", "Allocation per second", spark.bytes_text),
+    ("entities", "Entities", lambda v: f"{v:.0f}"),
+    ("tile entities", "Tile entities", lambda v: f"{v:.0f}"),
+    ("chunks", "Chunks loaded", lambda v: f"{v:.0f}"),
+    ("players", "Players", lambda v: f"{v:.0f}"),
+    ("ping", "Ping (median)", lambda v: f"{v:.0f} ms"),
+]
+
+
+class MetricsChart(QWidget):
+    """spark's metrics of the last hour as small line charts on one time axis, the profile's span shaded."""
+
+    COLUMNS, ROW, GAP, PAD = 4, 104, 12, 8
+
+    def __init__(self, ink_of: Callable[[], Ink]) -> None:
+        super().__init__()
+        self.ink_of = ink_of
+        self.charts: list[tuple[str, Callable[[float], str], spark.Series]] = []
+        self.span = (0, 1)  # epoch ms, the whole axis
+        self.shaded: tuple[int, int] | None = None
+        self.ref = (0, 0, "")  # start, end, what: for point_time
+        self.hover: float | None = None  # the time under the mouse, epoch ms: every chart shows its value then
+        self.setMouseTracking(True)
+
+    def set_metrics(self, metrics: dict[str, spark.Series], start: int, end: int, what: str, client: bool) -> None:
+        self.charts = [
+            (title, fmt, metrics[name])
+            for name, title, fmt in CHARTS
+            if name in metrics and not (client and name == "tps")
+        ]
+        if self.charts:
+            self.span = (
+                min(s.times[0] for _, _, s in self.charts),
+                max(max(s.times[-1] for _, _, s in self.charts), end if start else 0),
+            )
+        self.shaded = (start, end) if start and end > start else None
+        self.ref = (start, end, what)
+        rows = math.ceil(len(self.charts) / self.COLUMNS)
+        self.setFixedHeight(rows * (self.ROW + self.GAP))
+        self.update()
+
+    def _cell(self, i: int) -> QRectF:
+        width = (self.width() - self.GAP * (self.COLUMNS - 1)) / self.COLUMNS
+        row, col = divmod(i, self.COLUMNS)
+        return QRectF(col * (width + self.GAP), row * (self.ROW + self.GAP), width, self.ROW)
+
+    def _plot(self, cell: QRectF) -> QRectF:
+        return cell.adjusted(self.PAD, 34, -self.PAD, -self.PAD)
+
+    def _x(self, t: float, plot: QRectF) -> float:
+        lo, hi = self.span
+        return plot.left() + (t - lo) / max(1, hi - lo) * plot.width()
+
+    @staticmethod
+    def _nearest(s: spark.Series, t: float) -> int:
+        return min(range(len(s.times)), key=lambda k: abs(s.times[k] - t))
+
+    def paintEvent(self, event) -> None:
+        c = self.ink_of()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        small = p.font()
+        small.setPointSizeF(small.pointSizeF() * 0.85)
+        for i, (title, fmt, s) in enumerate(self.charts):
+            cell = self._cell(i)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.setBrush(c.surface)
+            p.drawRoundedRect(cell, 6, 6)
+            plot = self._plot(cell)
+            if self.shaded:
+                shade = QColor(c.primary)
+                shade.setAlpha(40)
+                a, b = (max(plot.left(), self._x(t, plot)) for t in self.shaded)
+                p.fillRect(QRectF(a, plot.top(), max(1.0, min(b, plot.right()) - a), plot.height()), shade)
+            lo, hi = min(s.values), max(s.values)
+            if hi - lo < 1e-9:
+                lo, hi = lo - 1, hi + 1
+            points = [
+                QPointF(self._x(t, plot), plot.bottom() - (v - lo) / (hi - lo) * plot.height())
+                for t, v in zip(s.times, s.values, strict=True)
+            ]
+            p.setPen(QPen(c.series(i % len(SERIES)), 1.6))
+            for a, b in zip(points, points[1:], strict=False):
+                p.drawLine(a, b)
+            if len(points) == 1:
+                p.drawEllipse(points[0], 2, 2)
+            k = len(s.values) - 1
+            if self.hover is not None:
+                k = self._nearest(s, self.hover)
+                p.setPen(QPen(c.muted, 1, Qt.PenStyle.DashLine))
+                p.drawLine(QPointF(points[k].x(), plot.top()), QPointF(points[k].x(), plot.bottom()))
+            p.setFont(small)
+            p.setPen(c.muted)
+            p.drawText(QRectF(cell.left() + self.PAD, cell.top() + 4, cell.width() - 2 * self.PAD, 14), title)
+            p.setPen(c.fg)
+            bold = QFont(small)
+            bold.setBold(True)
+            p.setFont(bold)
+            when = f"  {self._when(s.times[k])}" if self.hover is not None else ""
+            text = f"{fmt(s.values[k])}{when}"
+            p.drawText(QRectF(cell.left() + self.PAD, cell.top() + 17, cell.width() - 2 * self.PAD, 16), text)
+            p.setPen(c.muted)
+            p.setFont(small)
+            right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
+            p.drawText(QRectF(cell.left(), cell.top() + 4, cell.width() - self.PAD, 14), right, f"max {fmt(hi)}")
+
+    def _when(self, t: int) -> str:
+        start, end, what = self.ref
+        return spark.point_time(t, start, end, what)
+
+    def mouseMoveEvent(self, event) -> None:
+        pos = event.position()
+        found = next((i for i in range(len(self.charts)) if self._cell(i).contains(pos)), None)
+        hover = None
+        if found is not None:
+            plot, (lo, hi) = self._plot(self._cell(found)), self.span
+            share = min(1.0, max(0.0, (pos.x() - plot.left()) / max(1.0, plot.width())))
+            hover = lo + share * (hi - lo)
+        if hover != self.hover:
+            self.hover = hover
+            self.update()
+
+    def leaveEvent(self, event) -> None:
+        self.hover = None
+        self.update()
+
+
 class BarDelegate(QStyledItemDelegate):
     """Cells with a share (BAR_ROLE) get a bar behind their text."""
 

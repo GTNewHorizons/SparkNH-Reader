@@ -1,6 +1,6 @@
 ---
 name: spark-profile
-description: Read a spark report of a Minecraft 1.7.10 / GT New Horizons server or client (a spark.lucko.me link, its code, or a .sparkprofile or .sparkheap file) as text: CPU profiles to find what causes lag, heap summaries to find what fills memory. Use it whenever such a link or file shows up, instead of fetching the web page, which is a JavaScript viewer without the data.
+description: Read a spark report of a Minecraft 1.7.10 / GT New Horizons server or client (a spark.lucko.me link, its code, or a .sparkprofile, .sparkheap or .sparkhealth file) as text: CPU profiles to find what causes lag, heap summaries to find what fills memory, health reports. Use it whenever such a link or file shows up, instead of fetching the web page, which is a JavaScript viewer without the data.
 ---
 
 # Reading spark profiles
@@ -37,6 +37,12 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
 5. `--thread NAME` looks at another thread (the summary lists them); the server thread is the default.
 6. **Entities** lists them by type, by world, and the busiest chunks with block coordinates: a mob farm or
    dropped items piling up shows there.
+7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
+   profile missed, or memory that keeps growing, shows there.
+8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.
+
+A **health report** (`/spark health upload`) has the statistics and the last hour but no threads: only `summary`
+reads it.
 
 ## Heap summaries (/spark heapsummary)
 
