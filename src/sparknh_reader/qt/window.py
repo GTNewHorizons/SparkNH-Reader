@@ -870,7 +870,8 @@ class SparkWindow(QWidget):
             return text
 
         def spark_line(card: str, name: str, *parts, **options) -> None:
-            c[card].spark.set_series(m.get(name), span, shaded, tip(*parts), **options)
+            fmt = parts[0][2]  # the scale reads like the first value the tooltip shows
+            c[card].spark.set_series(m.get(name), span, shaded, start or p.end, tip(*parts), fmt, **options)
 
         def count(v: float) -> str:
             return f"{v:,.0f}"
@@ -1084,7 +1085,7 @@ class SparkWindow(QWidget):
             rows.append([
                 _item(spark.short_name(key), data=key, tip=key, muted=base),
                 _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=own / whole),
-                _item(f"{100 * total / whole:.1f}%", total, total / whole, heat=total / whole),
+                _item(f"{100 * total / whole:.1f}%", total, total / whole, heat=None if base else total / whole),
                 _item(mod.replace(" (package)", "?"), slot=found.mod_slots.get(mod), muted=base),
             ])  # fmt: skip
         self.methods.fill(rows, 1, stretch=3, wide=0)

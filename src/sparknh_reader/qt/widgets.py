@@ -6,14 +6,23 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from html import escape
 
-from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPersistentModelIndex, QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import (
+    QAbstractItemModel,
+    QEvent,
+    QModelIndex,
+    QPersistentModelIndex,
+    QPointF,
+    QRectF,
+    QSize,
+    Qt,
+    Signal,
+)
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
     QHBoxLayout,
     QLabel,
-    QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QToolTip,
@@ -87,8 +96,21 @@ def _contrast(a: QColor, b: QColor) -> float:
     return (hi + 0.05) / (lo + 0.05)
 
 
+_INKS: dict[tuple, Ink] = {}
+
+
 def ink(widget: QWidget, theme: str) -> Ink:
+    """The colours for this theme and palette, made once: tables ask for them for every cell they paint or size."""
     pal = widget.palette()
+    role = QPalette.ColorRole
+    roles = (role.Base, role.Text, role.PlaceholderText, role.Button, role.Highlight)
+    key = (theme, *(pal.color(r).rgba() for r in roles))
+    if key not in _INKS:
+        _INKS[key] = _make_ink(pal, theme)
+    return _INKS[key]
+
+
+def _make_ink(pal: QPalette, theme: str) -> Ink:
     c = gui_theme.colors(theme)
     role = QPalette.ColorRole
 
@@ -110,11 +132,12 @@ def ink(widget: QWidget, theme: str) -> Ink:
 
 
 class Sparkline(QWidget):
-    """A metric over the last hour (spark's 10 s points), the profile's span shaded, a guide line where it matters.
+    """A metric over the last hour (spark's 10 s points): its scale on the left, time under it from the start of the
+    profile (or before the report), the profile's span shaded, a guide line where it matters.
 
-    Hovering shows the value then (`tip` says what to show for a point's time)."""
+    Hovering shows the values then (`tip` says what to show for a point's time)."""
 
-    HEIGHT = 38
+    HEIGHT, LEFT, BOTTOM = 66, 46, 13
 
     def __init__(self, ink_of: Callable[[], Ink]) -> None:
         super().__init__()
@@ -123,35 +146,39 @@ class Sparkline(QWidget):
         self.second: spark.Series | None = None  # drawn faint, on the same scale (the slowest tick by the median)
         self.span = (0, 1)
         self.shaded: tuple[int, int] | None = None
+        self.ref = 0  # time 0 on the axis: the profile's start, or when the report was taken
         self.guide: float | None = None
         self.floor: float | None = None  # the scale starts here at most (0 for amounts)
         self.top: float | None = None  # and reaches this at least (the max heap)
         self.log = False
+        self.fmt: Callable[[float], str] = lambda v: f"{v:g}"
         self.tip: Callable[[int], str] = lambda t: ""
         self.hover: int | None = None
         self.setFixedHeight(self.HEIGHT)
         self.setMouseTracking(True)
 
     def set_series(
-        self, series: spark.Series | None, span: tuple[int, int], shaded: tuple[int, int] | None,
-        tip: Callable[[int], str], guide: float | None = None, second: spark.Series | None = None,
-        log: bool = False, floor: float | None = None, top: float | None = None,
+        self, series: spark.Series | None, span: tuple[int, int], shaded: tuple[int, int] | None, ref: int,
+        tip: Callable[[int], str], fmt: Callable[[float], str], guide: float | None = None,
+        second: spark.Series | None = None, log: bool = False, floor: float | None = None, top: float | None = None,
     ) -> None:  # fmt: skip
-        self.series, self.second, self.span, self.shaded, self.tip = series, second, span, shaded, tip
-        self.guide, self.log, self.floor, self.top = guide, log, floor, top
+        self.series, self.second, self.span, self.shaded, self.ref = series, second, span, shaded, ref
+        self.tip, self.fmt, self.guide, self.log, self.floor, self.top = tip, fmt, guide, log, floor, top
         self.setVisible(series is not None)
         self.update()
 
     def _scale(self) -> tuple[float, float]:
+        """The values at the bottom and the top (log10 of them on a log scale)."""
         values = list(self.series.values if self.series else []) + list(self.second.values if self.second else [])
         values += [v for v in (self.guide, self.floor, self.top) if v is not None]
         lo, hi = min(values), max(values)
-        if self.floor is not None:
-            lo = min(lo, self.floor)
         if self.log:
             lo = max(lo, 1.0)
             return math.log10(lo), math.log10(max(hi, lo * 10))
         return (lo, hi) if hi - lo > 1e-9 else (lo - 1, hi + 1)
+
+    def _plot(self) -> QRectF:
+        return QRectF(self.LEFT, 3, self.width() - self.LEFT - 2, self.height() - self.BOTTOM - 5)
 
     def _y(self, v: float, plot: QRectF) -> float:
         lo, hi = self._scale()
@@ -163,22 +190,67 @@ class Sparkline(QWidget):
         lo, hi = self.span
         return plot.left() + (t - lo) / max(1, hi - lo) * plot.width()
 
+    def _marks(self) -> list[int]:
+        """Times for the grid: every point when there are few, else round steps from time 0."""
+        lo, hi = self.span
+        if self.series and len(self.series.times) <= 30:
+            return list(self.series.times)
+        step = next(s for s in (60_000, 300_000, 600_000, 1_800_000) if (hi - lo) / s <= 8)
+        first = self.ref + math.ceil((lo - self.ref) / step) * step
+        return list(range(int(first), int(hi) + 1, step))
+
+    @staticmethod
+    def _rel(ms: float) -> str:
+        if abs(ms) < 500:
+            return "0"
+        sign = "-" if ms < 0 else "+"
+        s = abs(ms) / 1000
+        return f"{sign}{s / 60:.0f}m" if s >= 90 else f"{sign}{s:.0f}s"
+
     def paintEvent(self, event) -> None:
         if self.series is None:
             return
         c = self.ink_of()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        plot = QRectF(self.rect()).adjusted(0, 3, -1, -3)
+        plot = self._plot()
+        small = p.font()
+        small.setPointSizeF(small.pointSizeF() * 0.8)
+        p.setFont(small)
+        grid = QColor(c.muted)
+        grid.setAlpha(45)
         if self.shaded:
             shade = QColor(c.primary)
             shade.setAlpha(45)
             a, b = (min(plot.right(), max(plot.left(), self._x(t, plot))) for t in self.shaded)
             p.fillRect(QRectF(a, plot.top(), max(1.0, b - a), plot.height()), shade)
+        # the scale: lines at the bottom and the top, labelled
+        lo, hi = self._scale()
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for value, y in ((lo, plot.bottom()), (hi, plot.top())):
+            p.setPen(QPen(grid, 1))
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            p.setPen(c.muted)
+            label = self.fmt(10**value if self.log else value)
+            p.drawText(QRectF(0, y - 7, self.LEFT - 5, 14), right, label)
         if self.guide is not None:
             p.setPen(QPen(c.muted, 1, Qt.PenStyle.DashLine))
             y = self._y(self.guide, plot)
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+        # time: faint lines, labelled where there is room
+        labelled = -1e9
+        for t in self._marks():
+            x = self._x(t, plot)
+            p.setPen(QPen(grid, 1))
+            p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+            if x - labelled >= 40 and x + 12 <= self.width():
+                p.setPen(c.muted)
+                p.drawText(
+                    QRectF(x - 20, plot.bottom() + 2, 40, self.BOTTOM),
+                    Qt.AlignmentFlag.AlignCenter,
+                    self._rel(t - self.ref),
+                )
+                labelled = x
         for series, faint in ((self.second, True), (self.series, False)):
             if series is None:
                 continue
@@ -186,9 +258,8 @@ class Sparkline(QWidget):
             if faint:
                 color.setAlpha(110)
             p.setPen(QPen(color, 1.0 if faint else 1.6))
-            points = [
-                QPointF(self._x(t, plot), self._y(v, plot)) for t, v in zip(series.times, series.values, strict=True)
-            ]
+            pairs = zip(series.times, series.values, strict=True)
+            points = [QPointF(self._x(t, plot), self._y(v, plot)) for t, v in pairs]
             for a, b in zip(points, points[1:], strict=False):
                 p.drawLine(a, b)
             if len(points) == 1:
@@ -198,15 +269,27 @@ class Sparkline(QWidget):
             x = self._x(self.hover, plot)
             p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
 
+    def event(self, event) -> bool:
+        if event.type() == QEvent.Type.ToolTip:  # this one's own, not the card's
+            if self.hover is not None:
+                QToolTip.showText(event.globalPos(), self.tip(self.hover), self)
+            else:
+                QToolTip.hideText()
+            return True
+        return super().event(event)
+
     def mouseMoveEvent(self, event) -> None:
         if self.series is None:
             return
-        lo, hi = self.span
-        t = lo + max(0.0, min(1.0, event.position().x() / max(1, self.width()))) * (hi - lo)
+        plot, (lo, hi) = self._plot(), self.span
+        share = max(0.0, min(1.0, (event.position().x() - plot.left()) / max(1.0, plot.width())))
+        t = lo + share * (hi - lo)
         times = self.series.times
-        self.hover = times[min(range(len(times)), key=lambda k: abs(times[k] - t))]
-        QToolTip.showText(event.globalPosition().toPoint(), self.tip(self.hover), self)
-        self.update()
+        hover = times[min(range(len(times)), key=lambda k: abs(times[k] - t))]
+        if hover != self.hover:
+            self.hover = hover
+            QToolTip.showText(event.globalPosition().toPoint(), self.tip(hover), self)
+            self.update()
 
     def leaveEvent(self, event) -> None:
         self.hover = None
@@ -560,48 +643,71 @@ class BarDelegate(QStyledItemDelegate):
     def __init__(self, parent, ink_of: Callable[[], Ink]) -> None:
         super().__init__(parent)
         self.ink_of = ink_of
+        self._ink: Ink | None = None
+        self._text: dict[str, QColor] = {}
+
+    def colors(self) -> tuple[Ink, dict[str, QColor]]:
+        """The theme's colours, and the text colours made readable on it (worked out once per theme)."""
+        c = self.ink_of()
+        if c is not self._ink:
+            self._ink = c
+            self._text = {"bad": c.readable(c.bad), "warn": c.readable(c.warn)}
+            self._text |= {f"mod{i}": c.readable(c.series(slot)) for i, slot in enumerate(MOD_SLOTS)}
+        return c, self._text
 
     def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:
         super().initStyleOption(option, index)
-        c = self.ink_of()
+        share, slot, muted = index.data(HEAT_ROLE), index.data(MOD_ROLE), index.data(MUTED_ROLE)
+        if share is None and slot is None and not muted:
+            return
+        c, text = self.colors()
         color = None
-        share = index.data(HEAT_ROLE)
         if share is not None:
-            hot = heat(c, share)
-            if hot is not None:
-                color = c.readable(hot)
-                option.font.setBold(True)
-            elif share < 0.01:
-                color = c.muted
-        slot = index.data(MOD_ROLE)
+            level = heat_level(share)
+            color = text[level] if level else c.muted if share < 0.01 else None
         if slot is not None:
-            color = c.readable(c.series(MOD_SLOTS[slot % len(MOD_SLOTS)]))
-        if index.data(MUTED_ROLE):
+            color = text[f"mod{slot % len(MOD_SLOTS)}"]
+        if muted:
             color = c.muted
         if color is not None:
             option.palette.setColor(QPalette.ColorRole.Text, color)
 
+    BAR = 52  # the bar's width: the same on every row, beside the number rather than under it
+
+    def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
+        size = super().sizeHint(option, index)
+        if index.data(BAR_ROLE) is not None:
+            size.setWidth(size.width() + self.BAR + 10)
+        return size
+
     def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:
         share = index.data(BAR_ROLE)
-        if share and not option.state & QStyle.StateFlag.State_Selected:
-            c = self.ink_of()
-            hot = heat(c, index.data(HEAT_ROLE) or 0.0)
-            color = QColor(hot if hot is not None else c.primary)
-            color.setAlpha(110 if hot is not None else 70)
-            rect = QRectF(option.rect).adjusted(2, 4, -2, -4)
-            rect.setWidth(max(1.0, rect.width() * min(1.0, float(share))))
+        if share is not None:
+            c, _ = self.colors()
+            level = heat_level(index.data(HEAT_ROLE) or 0.0)
+            fill = QColor({"bad": c.bad, "warn": c.warn}.get(level, c.muted))
+            fill.setAlpha(200 if level else 140)
+            track = QColor(c.muted)
+            track.setAlpha(40)
+            rect = QRectF(option.rect.left() + 5, option.rect.center().y() - 3, self.BAR, 6)
+            super().paint(painter, option, index)
             painter.save()
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
             painter.setPen(Qt.PenStyle.NoPen)
-            painter.setBrush(color)
-            painter.drawRoundedRect(rect, 2, 2)
+            painter.setBrush(track)
+            painter.drawRoundedRect(rect, 3, 3)
+            if share > 0:
+                rect.setWidth(max(2.0, self.BAR * min(1.0, float(share))))
+                painter.setBrush(fill)
+                painter.drawRoundedRect(rect, 3, 3)
             painter.restore()
+            return
         super().paint(painter, option, index)
 
 
-def heat(c: Ink, share: float) -> QColor | None:
-    """The colour of a share of the thread that should be looked at: 10% and more, else 5% and more."""
-    return c.bad if share >= 0.10 else c.warn if share >= 0.05 else None
+def heat_level(share: float) -> str:
+    """A share of the thread that should be looked at: "bad" from 10%, "warn" from 5%, else ""."""
+    return "bad" if share >= 0.10 else "warn" if share >= 0.05 else ""
 
 
 # --- the call tree ------------------------------------------------------------------------------------
