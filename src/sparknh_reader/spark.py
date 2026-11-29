@@ -225,7 +225,9 @@ class Profile:
     ping: float = 0  # the players' median ping over the last 15 minutes, ms
     gc: dict[str, Gc] = field(default_factory=dict)  # during the profile
     gc_since_start: dict[str, Gc] = field(default_factory=dict)
-    uptime_ms: int = 0
+    uptime_ms: int = 0  # since the server finished starting
+    jvm_uptime_ms: int = 0  # since Java started: loading included
+    online_mode: str = ""  # "online" (accounts checked with Mojang) or "offline"
     client: bool = False
     engine: str = ""  # "async" (async-profiler) or "java" (spark's own sampler)
     players: int = 0
@@ -390,6 +392,8 @@ def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sou
     p.gc = _gcs(stats, 2)
     p.gc_since_start = _gcs(system, 3)
     p.uptime_ms = stats.int(3) or system.int(7)
+    p.jvm_uptime_ms = system.int(7)
+    p.online_mode = {1: "offline", 2: "online"}.get(stats.int(9), "")
     p.players = stats.int(7)
     p.entities = world.int(1)
     p.entity_counts = _entity_counts(world.msgs(2))
@@ -451,7 +455,8 @@ def parse(data: bytes) -> Profile:
         ]
         p.threads.append(Thread(t.str(1), frames, t.ints(5), t.doubles(4)))
     stats_by_id = root.msg_map(7, int_keys=True)
-    p.windows = [_window(wid, stats_by_id.get(wid) or _Msg(b"")) for wid in root.ints(6)]
+    # spark numbers the minutes since 1970; 1, 2, 3... read better and work the same with --window.
+    p.windows = [_window(i, stats_by_id.get(wid) or _Msg(b"")) for i, wid in enumerate(root.ints(6), 1)]
     return p
 
 
@@ -463,7 +468,7 @@ def parse_health(data: bytes) -> Profile:
     windows = sorted(root.msg_map(2, int_keys=True).items())
     p = Profile(health=True, end=taken, metrics=_metrics(meta.msg(9)))
     _statistics(p, meta.msg(2), meta.msg(3), meta.msg(4), meta.msgs(7))
-    p.windows = [_window(wid, w) for wid, w in windows]
+    p.windows = [_window(i, w) for i, (_, w) in enumerate(windows, 1)]
     p.start = min((w.start for w in p.windows if w.start), default=taken)
     return p
 
@@ -998,12 +1003,12 @@ GIB = 2**30
 
 
 def bytes_text(n: float) -> str:
-    """Binary units, as Java (-Xmx20G is 20 GB) and spark's viewer count them."""
+    """Binary units, named as such: -Xmx20G is 20 GiB."""
     if abs(n) >= GIB:
-        return f"{n / GIB:.1f} GB"
+        return f"{n / GIB:.1f} GiB"
     if abs(n) >= 2**20:
-        return f"{n / 2**20:.0f} MB"
-    return f"{n / 2**10:.0f} KB" if abs(n) >= 2**10 else f"{n:.0f} B"
+        return f"{n / 2**20:.0f} MiB"
+    return f"{n / 2**10:.0f} KiB" if abs(n) >= 2**10 else f"{n:.0f} B"
 
 
 def span_text(ms: float) -> str:
@@ -1088,6 +1093,10 @@ def header(p: Profile, name: str) -> list[str]:
             server += f"; entities {p.entities}"
         if p.uptime_ms:
             server += f"; up {span_text(p.uptime_ms)}"
+            if p.jvm_uptime_ms > p.uptime_ms + 1000:
+                server += f" (Java {span_text(p.jvm_uptime_ms)}, loading included)"
+        if p.online_mode == "offline":
+            server += "; offline mode"
         lines.append(server)
     memory = []
     if p.heap_total:
@@ -1173,7 +1182,7 @@ def timeline(p: Profile, worst: int = 5) -> list[str]:
     lines = [f"\n## Worst minutes ({len(shown)} of {len(windows)}, by slowest tick; the id works with --window)"]
     columns = [("players", "players"), ("entities", "entities"), ("tile_entities", "tiles"), ("chunks", "chunks")]
     columns = [(attr, title) for attr, title in columns if any(getattr(w, attr) >= 0 for w in shown)]
-    width = max(len(str(w.id)) for w in shown)
+    width = max(2, *(len(str(w.id)) for w in shown))
     head = f"{'id':<{width}}  {'at':>6}  {'ticks':>5}  {'TPS':>4}  {'median ms':>9}  {'max ms':>6}  {'CPU':>4}"
     lines.append(head + "".join(f"  {title:>8}" for _, title in columns))
     for w in shown:
@@ -1215,7 +1224,8 @@ def last_hour(
     first = min(s.times[0] for s in metrics.values())
     last = max(s.times[-1] for s in metrics.values())
     since = f", from {span_text(start - first)} before {what}" if start and first < start else ""
-    lines = [f"\n## The last hour (spark's metrics every 10 s, over {span_text(last - first)}{since})"]
+    title = "The last hour" if last - first >= 55 * 60_000 else "Since spark started recording"
+    lines = [f"\n## {title} (spark's metrics every 10 s, over {span_text(last - first)}{since})"]
 
     def at(t: int) -> str:
         return point_time(t, start, end, what)
@@ -1278,6 +1288,38 @@ def last_hour(
 
 
 STARTUP_MS = 5 * 60_000
+
+
+def minute_text(p: Profile, w: Window) -> str:
+    """Where a minute is, for findings: "in minute 3 (at 2m00s)", or "during the profile" when it is the only one."""
+    counted = [x for x in p.windows if x.ticks]
+    if len(counted) <= 1:
+        return "during the report's minute" if p.health else "during the profile"
+    at = f" (at {span_text(w.start - p.start)})" if w.start and p.start else ""
+    return f"in minute {w.id}{at}"
+
+
+def _startup_findings(p: Profile, windows: list[Window], warn: list[str], info: list[str]) -> None:
+    """A profile taken right after the server started, and TPS over 20: the server making up for lost ticks."""
+    started = p.uptime_ms - (0 if p.health else p.duration_ms)  # how long it had run when recording began
+    if p.uptime_ms and started < STARTUP_MS:
+        what = "Taken" if p.health else "Recorded"
+        warn.insert(
+            0,
+            f"{what} {span_text(max(0, started))} after the server finished starting: loading worlds and catching"
+            " up on ticks can fill it; record again once it has run for 5 minutes",
+        )
+    fastest = max([p.tps[0]] + [w.tps for w in windows])
+    if fastest > 20.2:
+        tps = p.metrics.get("tps")
+        low = _peak(tps, lowest=True) if tps else None
+        start = 0 if p.health else p.start
+        what = "the report" if p.health else "the profile"
+        fell = f" (it fell to {low[1]:.1f} {point_time(low[0], start, p.end, what)})" if low and low[1] < 18 else ""
+        info.append(
+            f"TPS {fastest:.1f} is over 20: the server runs extra ticks to make up for falling behind{fell}, so the"
+            " average hides that it could not keep up"
+        )
 
 
 def _metric_findings(p: Profile, warn: list[str], info: list[str]) -> None:
@@ -1657,7 +1699,7 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
     slowest = max(windows, key=lambda w: w.mspt_max, default=None)
     frozen = [w for w in windows if w.mspt_max >= 1000]
     if slowest and len(frozen) >= 3:  # not a one-off: say how to see what those ticks do
-        at = f" at {span_text(slowest.start - p.start)}" if slowest.start and p.start else ""
+        at = f", {minute_text(p, slowest)}"
         how = (
             ""
             if p.ticked
@@ -1668,8 +1710,7 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
             f" they recur{how}"
         )
     elif slowest and slowest.mspt_max >= 1000:
-        at = f" at {span_text(slowest.start - p.start)}" if slowest.start and p.start else ""
-        warn.append(f"A tick took {_ms(slowest.mspt_max)}{at} (minute {slowest.id}): the {game} froze")
+        warn.append(f"A tick took {_ms(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
     elif p.mspt.get("max", 0) >= 1000:  # before the profile started, or in a minute not recorded on its own
         warn.append(f"A tick took {_ms(p.mspt['max'])} in the last minute: the {game} froze")
     seconds = p.duration_ms / 1000
@@ -1679,12 +1720,14 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
     elif windows and not p.client:
         lowest = min(windows, key=lambda w: w.tps)
         if 0 < lowest.tps < 18:
-            warn.append(f"TPS fell to {lowest.tps:.1f} in minute {lowest.id} (20 is full speed)")
+            warn.append(f"TPS fell to {lowest.tps:.1f} {minute_text(p, lowest)} (20 is full speed)")
     if p.mspt.get("median", 0) >= 50:
         warn.append(f"Median tick {p.mspt['median']:.0f} ms: over the 50 ms a tick may take, so TPS is below 20")
     elif p.mspt.get("p95", 0) >= 50:
         info.append(f"1 tick in 20 takes over 50 ms (p95 {p.mspt['p95']:.0f} ms): short stutters")
     _metric_findings(p, warn, info)
+    if not p.client:
+        _startup_findings(p, windows, warn, info)
 
     during = any(g.collections for g in p.gc.values())
     for gc_name, g in (p.gc if during else p.gc_since_start).items():
@@ -1701,14 +1744,14 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
                 f" {_ms(g.avg_ms)} each on average; the {game} stops for each one"
             )
     if p.heap_max and p.heap_max < 4 * GIB:
-        warn.append(f"Max heap {bytes_text(p.heap_max)}: GTNH usually needs 6 GB or more (-Xmx)")
+        warn.append(f"Max heap {bytes_text(p.heap_max)}: GTNH usually needs 6 GiB or more (-Xmx)")
     if p.heap_max and p.old_gen_live >= 0.8 * p.heap_max:
         warn.append(
             f"After the last GC {bytes_text(p.old_gen_live)} of {bytes_text(p.heap_max)} was still in use:"
             " memory is nearly full (raise -Xmx, or look for a leak with /spark heapsummary)"
         )
     if "32-Bit" in p.jvm:
-        warn.append("32-bit Java: the heap can't grow past about 2-3 GB; install a 64-bit Java")
+        warn.append("32-bit Java: the heap can't grow past about 2-3 GiB; install a 64-bit Java")
     if 0 < p.cpu_threads <= 2:
         warn.append(f"Only {p.cpu_threads} CPU thread(s): the game shares them with GC, chunk saving and networking")
     if p.cpu_system[0] >= 0.9 and p.cpu_process[0] < 0.6 * p.cpu_system[0]:

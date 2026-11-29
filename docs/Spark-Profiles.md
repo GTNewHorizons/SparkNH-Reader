@@ -19,8 +19,8 @@ nh-workbench tools spark compare EARLIER LATER                      # two heap s
 
 | Tab | What it shows |
 |---|---|
-| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, with a coloured stripe when one looks wrong. The findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute, small charts of the last hour (when spark sends its metrics), the machine and Java. Click a minute in the chart to show only that minute in every tab. |
-| Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
+| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, each with its main numbers, a coloured stripe when one looks wrong, and a sparkline of the last hour when spark sends its metrics (the profile's span shaded; hover for the values then). TPS over 20 shows as catching up: the server making up for ticks it lost. The findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute (when the profile has more than one), the machine and Java. Click a minute in the chart to show only that minute in every tab. |
+| Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts; shares of 5% and more are orange, 10% and more red; the busiest mods have a colour each (the same in every tab); Minecraft, Forge and Java frames are greyed. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
 | Methods, Mods | Sortable, filterable tables of own and total time. Double click a mod to list its methods. |
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
 | Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
@@ -67,7 +67,7 @@ In order, a summary has:
 1. **The setup:** platform and pack versions, how it was recorded (every tick, or only ticks over N ms, which
    changes what the percentages mean), TPS and tick times, memory and GC, the machine, Java and JVM arguments.
 2. **Findings:** what stands out (below).
-3. **Worst minutes**, with an id that works with `--window`.
+3. **Worst minutes**, numbered from 1, with the number that works with `--window`.
 4. **The last hour**, when spark sends its metrics (GTNH's spark build does): TPS, tick time, CPU, heap,
    allocation, players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before
    the profile started.
@@ -81,6 +81,8 @@ to get a lock, not CPU time.
 
 Rules of thumb for GTNH: `[warn]` for problems, `[info]` for notes.
 
+- **Startup:** a profile recorded in the first 5 minutes after the server finished starting, when loading and
+  catching up can fill it. TPS over 20: the server making up for ticks it lost, which hides that it fell behind.
 - **Ticks:** frozen ticks; when they recur, the command that records only those. Low TPS, also worked out from
   the ticks the profile counted. Autosaves long enough to stutter. Low TPS or a frozen tick in the hour before
   the profile that the profile itself did not catch (the first 5 minutes after the start are left out).
@@ -126,7 +128,7 @@ what grew, which is how a leak shows.
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
 - **Pack versions:** recent spark versions list the mods, so the header names GregTech, the NH Coremod, GTNH Lib,
   Hodgepodge, Angelica and lwjgl3ify with their versions.
-- **Units:** binary, as Java and spark's viewer count them: `-Xmx20G` reads 20 GB.
+- **Units:** binary, and written so: `-Xmx20G` reads 20 GiB.
 
 ## Skill for Claude Code, Codex and OpenCode
 

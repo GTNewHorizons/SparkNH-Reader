@@ -123,7 +123,7 @@ def test_parse_reads_metadata_and_frames(profile):
     assert p.ticked and p.tick_threshold_ms == 200 and p.included_ticks == 34 and p.ticks == 2400
     assert p.tps == (14.7, 18.7, 19.5) and p.mspt["p95"] == 35.2 and p.mspt["max"] == 900
     assert p.heap_total == 3_000_000_000 and p.duration_ms == 120_000 and p.interval_us == 4000
-    assert [w.id for w in p.windows] == [100, 101] and p.windows[0].tile_entities == -1
+    assert [w.id for w in p.windows] == [1, 2] and p.windows[0].tile_entities == -1
     t = p.threads[0]
     assert t.name == "Server thread" and t.roots == [0] and len(t.frames) == 6
     assert t.frames[3].key == "a.Mod.helper" and t.frames[0].children == [1, 2]
@@ -141,7 +141,7 @@ def test_own_and_total_time(profile):
 
 
 def test_one_window_only(profile):
-    view = spark.View(profile, profile.threads[0], windows=[101])
+    view = spark.View(profile, profile.threads[0], windows=[2])
     assert view.whole == 10 and view.own_by_method()["a.Mod.tick"] == 7
 
 
@@ -162,7 +162,7 @@ def test_summary_report(profile):
     assert "Mode: only ticks over 200 ms were kept (34 of 2400 ticks)" in text
     assert "SomePlayer" not in text and "d96247b3" not in text  # who recorded it stays out
     assert "JVM args: -Xmx8G (+1 --add-opens/--add-exports)" in text
-    assert "## Worst minutes" in text and text.index("100  ") < text.index("101  ")
+    assert "## Worst minutes" in text and text.index("1     0.0s") < text.index("2    1m00s")
     assert " 55.0%  a.Mod.tick" in text  # own time, 11 of 20 ms
     assert " 80.0%  a.Mod.tick" in text  # total time, 16 of 20
     focus = spark.focus_report(profile, "abc", "helper", up=True)
@@ -227,7 +227,7 @@ def test_cli_needs_no_checkouts(tmp_path):
     res = runner.invoke(app, [*base, "summary", str(file)])
     assert res.exit_code == 0, res.output
     assert res.output.startswith("# spark profile lag")
-    res = runner.invoke(app, [*base, "callers", str(file), "helper", "--window", "100"])
+    res = runner.invoke(app, [*base, "callers", str(file), "helper", "--window", "1"])
     assert res.exit_code == 0 and "Only" not in res.output and "Mod.helper" in res.output
     res = runner.invoke(app, [*base, "tree", str(file), "nope"])
     assert res.exit_code == 1
@@ -345,7 +345,7 @@ def test_memory_and_machine_details(profile):
     assert (profile.heap_max, profile.old_gen_live, profile.uptime_ms) == (3_500_000_000, 3_000_000_000, 1_800_000)
     assert profile.gc_since_start["MarkSweepCompact"].collections == 7 and profile.engine == "java"
     text = spark.summary(profile, "abc")
-    assert "heap 1.5 GB used, 2.8 GB allocated, 3.3 GB max; old gen after the last GC 2.8 GB" in text
+    assert "heap 1.5 GiB used, 2.8 GiB allocated, 3.3 GiB max; old gen after the last GC 2.8 GiB" in text
     assert "GC since start MarkSweepCompact 7x avg 2.9 s" in text and "up 30m00s" in text
     assert "Java Adoptium 25 (OpenJDK 32-Bit Server VM)" in text
 
@@ -355,8 +355,8 @@ def test_findings(profile):
     findings = text[text.index("## Findings") : text.index("## Worst minutes")]
     for expected in (
         "[warn] GC MarkSweepCompact: 7 collections since start, 2.9 s each on average",
-        "[warn] Max heap 3.3 GB: GTNH usually needs 6 GB or more",
-        "[warn] After the last GC 2.8 GB of 3.3 GB was still in use",
+        "[warn] Max heap 3.3 GiB: GTNH usually needs 6 GiB or more",
+        "[warn] After the last GC 2.8 GiB of 3.3 GiB was still in use",
         "[warn] 32-bit Java",
         "[warn] Only 2 CPU thread(s)",
     ):
@@ -418,7 +418,7 @@ def test_findings_on_ticks_machine_and_mods():
     assert "Only 26 ticks in 21.0s: about 1.2 TPS during the profile" in found
     lone = [f for f in spark.findings(p, spark.View(p, p.threads[0])) if f.text.startswith("GC G1 Old")]
     assert [f.level for f in lone] == ["info"] and "while the world loaded" in lone[0].text  # one, at load
-    assert "Only 4.7 GB free on the disk: saves and backups may fail" in found
+    assert "Only 4.7 GiB free on the disk: saves and backups may fail" in found
     assert not any("swap" in f for f in found)  # Windows' page file figures read as tens of GB in use
     text = "\n".join(spark.header(p, "abc"))
     assert "CPU (8 threads), CPU use not reported" in text
@@ -442,17 +442,17 @@ def test_heap_summary(monkeypatch, tmp_path):
         spark.load_profile(str(file))
 
     text = spark.heap_report(heap, name)
-    assert "SomePlayer" not in text and "Live objects: 1,510 in 3 classes, 67 MB" in text
+    assert "SomePlayer" not in text and "Live objects: 1,510 in 3 classes, 67 MiB" in text
     assert text.index("byte[]") < text.index("java.lang.String") < text.index("a.Machine")
     assert "a.Machine  [Mod A]" in text
 
     later = spark.parse_heap(heap_bytes(HEAP_B))
     growth = spark.heap_compare(heap, "before", later, "after")
     rows = growth.split("## Grew the most")[1].split("## By mod")[0].splitlines()[2:]
-    assert "byte[]" in rows[0] and "+10 MB" in rows[0]
+    assert "byte[]" in rows[0] and "+10 MiB" in rows[0]
     assert "+89,990" in rows[1] and "[Mod A]" in rows[1] and "+400 B" in rows[2]
     by_mod = growth.split("## By mod")[1]
-    assert "-   10 MB  java" in by_mod and "+    9 MB  Mod A" in by_mod
+    assert "-  10 MiB  java" in by_mod and "+   9 MiB  Mod A" in by_mod
 
 
 def test_cli_heap_summary_and_compare(tmp_path):
@@ -479,7 +479,7 @@ def test_heap_compare_starts_from_the_earlier_one():
     assert earlier[0].generated == START
     assert spark.heap_in_order(later, earlier) == (earlier, later)  # whichever was loaded first
     text = spark.heap_compare(*earlier, *later)
-    assert "Taken 1h30m apart" in text and "+9 MB" in text and "restarted" not in text
+    assert "Taken 1h30m apart" in text and "+9 MiB" in text and "restarted" not in text
     growth = {cls: (size, count) for cls, size, count, _ in spark.heap_deltas(earlier[0], later[0])}
     assert growth["a.Machine"] == (8_999_000, 89_990) and growth["java.lang.String"] == (-20_000_000, -500)
 
@@ -599,7 +599,7 @@ def test_what_the_gtnh_build_adds():
     assert p.spark_version == "v1.0.3" and p.mods == {"gregtech": "5.09.55.36"}  # Minecraft is built in
     assert p.ping == 52 and p.allocation_rate == 400 * 2**20 and p.mode == "execution" and not p.metrics
     text = "\n".join(spark.header(p, "abc"))
-    assert "spark v1.0.3" in text and "median ping 52 ms" in text and "allocating 400 MB/s" in text
+    assert "spark v1.0.3" in text and "median ping 52 ms" in text and "allocating 400 MiB/s" in text
     assert "Mods reported: 1; GregTech 5.09.55.36" in text
 
 
@@ -623,16 +623,16 @@ def test_metrics_of_the_last_hour():
     tps = p.metrics["tps"]
     assert tps.times[0] == begin and tps.times[-1] == begin + (n - 1) * 10_000 and tps.values[12] == 12.0
     text = spark.summary(p, "abc")
-    hour = text.split("## The last hour")[1].split("\n## ")[0]
+    hour = text.split("## Since spark started recording")[1].split("\n## ")[0]
     assert "from 30m00s before the profile" in hour
     assert "TPS: typical 20.0, lowest 12.0 28m00s before the profile; under 18 for about 10.0s" in hour
     assert "slowest tick 1.5 s 28m00s before the profile" in hour
-    assert "Heap used: 2.0 GB -> 5.0 GB of 8.0 GB max" in hour and "World: players 2; entities 1000 -> 1192" in hour
+    assert "Heap used: 2.0 GiB -> 5.0 GiB of 8.0 GiB max" in hour and "World: players 2; entities 1000 -> 1192" in hour
     assert "Ping (the players' median): typical 45 ms" in hour
     found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
     assert "TPS fell to 12.0 28m00s before the profile, while the profile saw none of it: record while it lags" in found
     assert "A tick took 1.5 s 28m00s before the profile: the server froze" in found
-    assert any(f.startswith("The heap's low point (after GCs) rose from 2.0 GB to") for f in found)
+    assert any(f.startswith("The heap's low point (after GCs) rose from 2.0 GiB to") for f in found)
     calm = spark.parse(gtnh_profile(metrics=metrics_bytes(begin, n)))
     assert not any("TPS fell" in f.text or "heap's low" in f.text for f in spark.findings(calm, None))
     p.uptime_ms = 33 * 60_000  # up since just before the slow tick: the worlds were loading
@@ -658,7 +658,7 @@ def test_health_report(tmp_path):
     for data in (health_bytes(), health_bytes(windows=False)):
         assert spark.kind_of(data) == "health"
     p = spark.parse_upload(health_bytes())
-    assert isinstance(p, spark.Profile) and p.health and not p.threads and [w.id for w in p.windows] == [7, 8]
+    assert isinstance(p, spark.Profile) and p.health and not p.threads and [w.id for w in p.windows] == [1, 2]
     text = spark.summary(p, "abc")
     assert text.startswith("# spark health report abc: Forge 10.13.4.1614, Minecraft 1.7.10, spark v1.0.3")
     assert "statistics and the last hour's metrics, no call tree" in text and "## Worst minutes" in text
@@ -682,4 +682,23 @@ def test_heap_summary_with_metrics():
     )
     heap = spark.parse_heap(blob(1, meta) + rows)
     assert heap.spark_version == "v1.0.3" and "heap used" in heap.metrics
-    assert "## The last hour (spark's metrics every 10 s, over 10m00s)" in spark.heap_report(heap, "abc")
+    assert "## Since spark started recording (spark's metrics every 10 s, over 10m00s)" in spark.heap_report(
+        heap, "abc"
+    )
+
+
+def test_right_after_startup_and_catching_up():
+    begin = START - 60_000
+    p = spark.parse(gtnh_profile(metrics=metrics_bytes(begin, 19, low_tps_at=2)))
+    p.uptime_ms, p.jvm_uptime_ms, p.tps = 160_000, 240_000, (21.0, 18.7, 19.5)
+    p.windows = p.windows[:1]
+    p.windows[0].mspt_max = 1500
+    found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
+    assert found[0].startswith("Recorded 40.0s after the server finished starting")
+    assert "A tick took 1.5 s during the profile: the server froze" in found
+    catching = next(f for f in found if f.startswith("TPS 21.0 is over 20"))
+    assert "(it fell to 12.0 40.0s before the profile)" in catching
+    header = "\n".join(spark.header(p, "abc"))
+    assert "up 2m40s (Java 4m00s, loading included)" in header
+    p.uptime_ms = 30 * 60_000
+    assert not any("finished starting" in f.text for f in spark.findings(p, None))

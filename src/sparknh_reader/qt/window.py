@@ -6,7 +6,7 @@ The text report is the counterpart of tui_spark.SparkScreen, on the same spark m
 
 import asyncio
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
@@ -18,7 +18,6 @@ from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
     QComboBox,
-    QGridLayout,
     QHBoxLayout,
     QHeaderView,
     QLabel,
@@ -41,6 +40,10 @@ from . import spark
 from .gui_spark_widgets import (
     BAD,
     BAR_ROLE,
+    HEAT_ROLE,
+    MOD_ROLE,
+    MOD_SLOTS,
+    MUTED_ROLE,
     OK,
     SERIES,
     SORT_ROLE,
@@ -48,9 +51,9 @@ from .gui_spark_widgets import (
     BarDelegate,
     CallTreeModel,
     Card,
+    CardGrid,
     Findings,
     Ink,
-    MetricsChart,
     PartsBar,
     ReportHighlighter,
     Timeline,
@@ -95,6 +98,7 @@ class Digest:
     methods: list[tuple[str, str, float, float]]  # key, mod, own, total
     mods: list[tuple[str, float, str]]  # mod, own, its method with the most own time
     tree: spark.Merged | None
+    mod_slots: dict[str, int] = field(default_factory=dict)  # the busiest mods' colours: mod -> SERIES slot
 
 
 def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> Digest:
@@ -117,14 +121,24 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> D
     by_mod = sorted(view.own_by_package().items(), key=lambda kv: -kv[1])
     mods = [(m, v, top.get(m, ("", 0))[0]) for m, v in by_mod if v > 0]
     tree = spark.callees(view, list(view.thread.roots))
-    return Digest(view, spark.findings(p, view), spark.tick_parts(view), methods, mods, tree)
+    busiest = [m for m, _, _ in mods if m not in spark.NOT_MODS][: len(MOD_SLOTS)]
+    slots = {m: i for i, m in enumerate(busiest)}
+    return Digest(view, spark.findings(p, view), spark.tick_parts(view), methods, mods, tree, slots)
 
 
 def _item(
-    text: str, sort: object = None, bar: float | None = None, data: object = None, tip: str = ""
-) -> QStandardItem:
+    text: str, sort: object = None, bar: float | None = None, data: object = None, tip: str = "",
+    heat: float | None = None, slot: int | None = None, muted: bool = False,
+) -> QStandardItem:  # fmt: skip
+    """A table cell; heat (a share of the thread), slot (a mod's colour) and muted colour its text."""
     item = QStandardItem(text)
     item.setEditable(False)
+    if heat is not None:
+        item.setData(heat, HEAT_ROLE)
+    if slot is not None:
+        item.setData(slot, MOD_ROLE)
+    if muted:
+        item.setData(True, MUTED_ROLE)
     item.setData(text.lower() if sort is None else sort, SORT_ROLE)
     if bar is not None:
         item.setData(bar, BAR_ROLE)
@@ -376,17 +390,13 @@ class SparkWindow(QWidget):
             ("tps", "TPS"), ("tick", "Tick time"), ("cpu", "CPU"),
             ("heap", "Memory"), ("gc", "GC pauses"), ("world", "World"),
         )}  # fmt: skip
-        grid = QGridLayout()
-        grid.setSpacing(10)
-        for i, card in enumerate(self.cards.values()):
-            grid.addWidget(card, i // 3, i % 3)
+        grid = CardGrid(list(self.cards.values()))
         self.findings = Findings(self.ink)
         self.parts_title = _heading("Where the server thread goes")
         self.parts = PartsBar(self.ink)
         self.timeline = Timeline(self.ink)
         self.timeline.picked.connect(lambda wid: self.set_scope(windows=None if wid is None else [wid]))
-        self.metrics_title = _heading("The last hour")
-        self.metrics = MetricsChart(self.ink)
+        self.timeline_title = _heading("Each minute")
         self.machine = QLabel()
         self.machine.setWordWrap(True)
         self.machine.setTextFormat(Qt.TextFormat.RichText)
@@ -397,15 +407,13 @@ class SparkWindow(QWidget):
         column.setContentsMargins(12, 10, 12, 12)
         column.setSpacing(8)
         column.addWidget(self.subtitle)
-        column.addLayout(grid)
+        column.addWidget(grid)
         column.addWidget(_heading("Findings"))
         column.addWidget(self.findings)
         column.addWidget(self.parts_title)
         column.addWidget(self.parts)
-        column.addWidget(_heading("Each minute"))
+        column.addWidget(self.timeline_title)
         column.addWidget(self.timeline)
-        column.addWidget(self.metrics_title)
-        column.addWidget(self.metrics)
         column.addWidget(_heading("Machine and Java"))
         column.addWidget(self.machine)
         column.addStretch(1)
@@ -828,47 +836,94 @@ class SparkWindow(QWidget):
         self.findings.show_findings(found.findings)
         self._fill_parts(p, found)
         self.timeline.set_profile(p, self.windows)
-        start, what = (0, "the report") if p.health else (p.start, "the profile")
-        self.metrics.set_metrics(p.metrics, start, p.end, what, p.client)
-        self.metrics_title.setVisible(bool(self.metrics.charts))
-        self.metrics.setVisible(bool(self.metrics.charts))
-        shaded = "" if p.health else "; the profile shaded"
-        self.metrics_title.setText(f"The last hour (spark's metrics every 10 s{shaded})")
+        minutes = len([w for w in p.windows if w.ticks]) >= 2  # one minute: the cards' sparklines say more
+        self.timeline.setVisible(minutes)
+        self.timeline_title.setVisible(minutes)
         self.machine.setText(self._machine_html(p))
 
     def _fill_cards(self, p: spark.Profile) -> None:
         picked = self._picked_windows()
         which = "the picked minute" if picked else "the last minute"
-        c = self.cards
+        c, m = self.cards, p.metrics
+        start, what = (0, "the report") if p.health else (p.start, "the profile")
+        span = (
+            min((s.times[0] for s in m.values()), default=0),
+            max([s.times[-1] for s in m.values()] + [p.end]),
+        )
+        shaded = None if p.health else (p.start, p.end)
+
+        def when(t: int) -> str:
+            return spark.point_time(t, start, p.end, what)
+
+        def value_at(name: str, t: int) -> float | None:
+            s = m.get(name)
+            if not s:
+                return None
+            k = min(range(len(s.times)), key=lambda i: abs(s.times[i] - t))
+            return s.values[k] if abs(s.times[k] - t) <= 10_000 else None
+
+        def tip(*parts: tuple[str, str, Callable[[float], str]]) -> Callable[[int], str]:
+            def text(t: int) -> str:
+                shown = [f"{label} {fmt(v)}" for label, name, fmt in parts if (v := value_at(name, t)) is not None]
+                return f"{when(t)}\n" + "\n".join(shown)
+
+            return text
+
+        def spark_line(card: str, name: str, *parts, **options) -> None:
+            c[card].spark.set_series(m.get(name), span, shaded, tip(*parts), **options)
+
+        def count(v: float) -> str:
+            return f"{v:,.0f}"
+
+        def percent(v: float) -> str:
+            return f"{100 * v:.0f}%"
+
+        # TPS: a server catching up runs over 20, which hides that it fell behind
+        tps_series = m.get("tps")
+        low = min(tps_series.values) if tps_series else None
         if picked:
             tps = sum(w.tps for w in picked) / len(picked)
-            c["tps"].set(f"{tps:.1f}", f"in {which}", *self._tps_state(tps))
+            c["tps"].set(f"{tps:.1f}", f"in {which}", *self._tps_state(tps, tps))
         elif any(p.tps):
-            c["tps"].set(
-                f"{p.tps[0]:.1f}", f"5 min {p.tps[1]:.1f}   ·   15 min {p.tps[2]:.1f}", *self._tps_state(p.tps[0])
-            )
+            worst = min([t for t in p.tps if t > 0] + ([low] if low is not None else []))
+            state, label = self._tps_state(p.tps[0], worst)
+            detail = ""
+            if p.tps[0] > 20.2:
+                detail = "over 20: making up for ticks it fell behind on"
+            if tps_series and low is not None and low < 19.5:
+                t = tps_series.times[tps_series.values.index(low)]
+                detail = "; ".join(x for x in (detail, f"lowest {low:.1f} {when(t)}") if x)
+            c["tps"].set(f"{p.tps[0]:.1f}", detail, state, label, more=f"5m {p.tps[1]:.1f} · 15m {p.tps[2]:.1f}")
         else:
             c["tps"].set("-", "not reported")
+        spark_line("tps", "tps", ("TPS", "tps", lambda v: f"{v:.1f}"), guide=20.0)
+
+        # Tick time
         if picked:
             median = sum(w.mspt_median for w in picked) / len(picked)
             slowest = max(w.mspt_max for w in picked)
             state, label = (BAD, "over budget") if median >= 50 else (WARN, "froze") if slowest >= 1000 else (OK, "")
-            c["tick"].set(_ms(median), f"median; slowest {_ms(slowest)} in {which}", state, label)
+            c["tick"].set(_ms(median), f"median in {which}", state, label, more=f"max {_ms(slowest)}")
         elif p.mspt.get("median"):
-            m = p.mspt
-            if m["median"] >= 50:
+            t = p.mspt
+            if t["median"] >= 50:
                 state, label = BAD, "over budget"
-            elif m["max"] >= 1000:
+            elif t["max"] >= 1000:
                 state, label = BAD, "froze"
-            elif m["p95"] >= 50:
+            elif t["p95"] >= 50:
                 state, label = WARN, "stutters"
             else:
                 state, label = OK, "smooth"
-            tip = "A tick may take 50 ms for 20 TPS"
-            detail = f"median; p95 {_ms(m['p95'])}, slowest {_ms(m['max'])} in {which}"
-            c["tick"].set(_ms(m["median"]), detail, state, label, tip)
+            more = f"p95 {_ms(t['p95'])} · max {_ms(t['max'])}"
+            c["tick"].set(_ms(t["median"]), f"median, {which}; 50 ms keeps 20 TPS", state, label, more=more)
         else:
             c["tick"].set("-", "not reported")
+        spark_line(
+            "tick", "tick median", ("median", "tick median", _ms), ("slowest", "tick max", _ms),
+            guide=50.0, second=m.get("tick max"), log=True,
+        )  # fmt: skip
+
+        # CPU
         process = sum(w.cpu_process for w in picked) / len(picked) if picked else p.cpu_process[0]
         if not spark.cpu_reported(p):
             c["cpu"].set("-", f"use not reported; {p.cpu_threads} threads" if p.cpu_threads else "not reported")
@@ -876,10 +931,16 @@ class SparkWindow(QWidget):
             busy = p.cpu_system[0] >= 0.9 and p.cpu_process[0] < 0.6 * p.cpu_system[0]
             few = 0 < p.cpu_threads <= 2
             state, label = (WARN, "few threads") if few else (WARN, "busy machine") if busy else ("", "")
-            detail = f"of the machine, by the game; machine {100 * p.cpu_system[0]:.0f}%, {p.cpu_threads} threads"
-            c["cpu"].set(f"{100 * process:.0f}%", detail, state, label, p.cpu_model)
+            detail = f"by the game, {p.cpu_threads} threads"
+            more = f"machine {100 * p.cpu_system[0]:.0f}%"
+            c["cpu"].set(f"{100 * process:.0f}%", detail, state, label, p.cpu_model, more=more)
         else:
             c["cpu"].set("-", "not reported")
+        spark_line(
+            "cpu", "cpu game", ("game", "cpu game", percent), ("machine", "cpu machine", percent), floor=0.0, top=1.0
+        )
+
+        # Memory
         if p.heap_total:
             limit = p.heap_max or p.heap_total
             state, label = "", ""
@@ -887,45 +948,69 @@ class SparkWindow(QWidget):
                 state, label = BAD, "nearly full"
             elif p.heap_max and p.heap_max < 4 * spark.GIB:
                 state, label = WARN, "small"
-            detail = f"used of {spark.bytes_text(limit)} max; {spark.bytes_text(p.heap_total)} allocated"
+            parts = []
             if p.old_gen_live:
-                detail += f", {spark.bytes_text(p.old_gen_live)} after the last GC"
+                parts.append(f"{spark.bytes_text(p.old_gen_live)} after the last GC")
             if p.allocation_rate:
-                detail += f"; allocating {spark.bytes_text(p.allocation_rate)}/s"
-            c["heap"].set(spark.bytes_text(p.heap_used), detail, state, label)
+                parts.append(f"allocating {spark.bytes_text(p.allocation_rate)}/s")
+            tip_text = f"{spark.bytes_text(p.heap_total)} allocated by Java"
+            more = f"of {spark.bytes_text(limit)}"
+            c["heap"].set(spark.bytes_text(p.heap_used), " · ".join(parts), state, label, tip_text, more=more)
         else:
             c["heap"].set("-", "not reported")
+        spark_line(
+            "heap", "heap used", ("heap", "heap used", spark.bytes_text),
+            ("non-heap", "non-heap used", spark.bytes_text), ("allocating /s", "allocation", spark.bytes_text),
+            floor=0.0, top=float(p.heap_max) or None,
+        )  # fmt: skip
+
+        # GC pauses
         during = any(g.collections for g in p.gc.values())
         gcs = {n: g for n, g in (p.gc if during else p.gc_since_start).items() if g.collections}
         if gcs:
             pausing = {n: g for n, g in gcs.items() if spark.pauses_game(n)} or gcs
-            worst = max(pausing.values(), key=lambda g: g.avg_ms)
+            name, worst = max(pausing.items(), key=lambda kv: kv[1].avg_ms)
             state = BAD if worst.avg_ms >= 1000 else WARN if worst.avg_ms >= 200 else OK
             label = {BAD: "freezes", WARN: "long", OK: "short"}[state]
             if state != OK and spark.lone_gc(worst, during):
                 state, label = "", "once, likely at world load"
+            every = f", every {spark.span_text(worst.every_ms)}" if worst.every_ms else ""
+            more = f"{worst.collections}x{every}"
             listed = ", ".join(f"{n} {g.collections}x {_ms(g.avg_ms)}" for n, g in gcs.items())
-            detail = f"longest average; {'during the profile' if during else 'since start'}: {listed}"
-            c["gc"].set(_ms(worst.avg_ms), detail, state, label)
+            detail = f"{'during the profile' if during else 'since start'}: {listed}"
+            c["gc"].set(_ms(worst.avg_ms), detail, state, label, f"The longest average pause: {name}", more=more)
         else:
             c["gc"].set("-", "no collections reported")
+        spark_line("gc", "allocation", ("allocating /s", "allocation", spark.bytes_text), floor=0.0)
+
+        # World
         last = picked[-1] if picked else next((w for w in reversed(p.windows) if w.ticks), None)
         players = last.players if last else p.players
         entities = last.entities if last else p.entities
         chunks = last.chunks if last else -1
+        tiles = last.tile_entities if last else -1
+        extra = [f"{tiles:,} tile entities" if tiles >= 0 else "", f"{chunks:,} chunks" if chunks >= 0 else ""]
+        extra.append(f"ping {p.ping:.0f} ms" if p.ping else "")
+        detail = " · ".join(x for x in extra if x)
         if players >= 0:
-            loaded = f", {chunks} chunks loaded" if chunks >= 0 else ""
-            ping = f", median ping {p.ping:.0f} ms" if p.ping else ""
-            c["world"].set(f"{players} player{'s' if players != 1 else ''}", f"{entities} entities{loaded}{ping}")
+            more = f"{entities:,} entities"
+            c["world"].set(f"{players} player{'s' if players != 1 else ''}", detail, more=more)
         else:  # a client reports no players or entities of its own
-            c["world"].set(f"{chunks} chunks" if chunks >= 0 else "-", "loaded" if chunks >= 0 else "not reported")
+            c["world"].set(f"{chunks:,} chunks" if chunks >= 0 else "-", "loaded" if chunks >= 0 else "not reported")
+        spark_line(
+            "world", "entities", ("players", "players", count), ("entities", "entities", count),
+            ("tile entities", "tile entities", count), ("chunks", "chunks", count),
+            ("ping", "ping", lambda v: f"{v:.0f} ms"), floor=0.0,
+        )  # fmt: skip
 
-    def _tps_state(self, tps: float) -> tuple[str, str]:
+    def _tps_state(self, tps: float, worst: float) -> tuple[str, str]:
         if self.profile is not None and self.profile.client:  # a client's own ticks: no server falls behind
             return "", ""
-        if tps >= 19.5:
+        if tps > 20.2:
+            return WARN, "catching up"
+        if worst >= 19.5:
             return OK, "full speed"
-        return (WARN, "behind") if tps >= 15 else (BAD, "far behind")
+        return (WARN, "behind") if worst >= 15 else (BAD, "far behind")
 
     def _fill_parts(self, p: spark.Profile, found: Digest) -> None:
         shown_parts = found.view is not None and p.mode == "execution"
@@ -970,7 +1055,13 @@ class SparkWindow(QWidget):
         if p.non_heap:
             rows.append(("Non-heap", spark.bytes_text(p.non_heap)))
         if p.uptime_ms:
-            rows.append(("Up for", spark.span_text(p.uptime_ms)))
+            up = spark.span_text(p.uptime_ms)
+            if p.jvm_uptime_ms > p.uptime_ms + 1000:
+                up += f" since it finished starting; Java {spark.span_text(p.jvm_uptime_ms)}, loading included"
+            rows.append(("Up for", up))
+        if p.online_mode:
+            checked = "checked" if p.online_mode == "online" else "not checked"
+            rows.append(("Mode", f"{p.online_mode} (accounts {checked})"))
         if not p.health:
             rows.append(("Sampling", spark.sampling_text(p)))
         if p.spark_version:
@@ -989,11 +1080,12 @@ class SparkWindow(QWidget):
         whole = found.view.whole
         rows = []
         for key, mod, own, total in found.methods:
+            base = mod in spark.NOT_MODS
             rows.append([
-                _item(spark.short_name(key), data=key, tip=key),
-                _item(f"{100 * own / whole:.1f}%", own, own / whole),
-                _item(f"{100 * total / whole:.1f}%", total, total / whole),
-                _item(mod.replace(" (package)", "?")),
+                _item(spark.short_name(key), data=key, tip=key, muted=base),
+                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=own / whole),
+                _item(f"{100 * total / whole:.1f}%", total, total / whole, heat=total / whole),
+                _item(mod.replace(" (package)", "?"), slot=found.mod_slots.get(mod), muted=base),
             ])  # fmt: skip
         self.methods.fill(rows, 1, stretch=3, wide=0)
 
@@ -1001,8 +1093,8 @@ class SparkWindow(QWidget):
         whole = found.view.whole
         rows = [
             [
-                _item(mod.replace(" (package)", "?"), data=mod),
-                _item(f"{100 * own / whole:.1f}%", own, own / whole),
+                _item(mod.replace(" (package)", "?"), data=mod, slot=found.mod_slots.get(mod)),
+                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=own / whole),
                 _item(spark.short_name(key) if key else "", tip=key),
             ]
             for mod, own, key in found.mods
@@ -1171,7 +1263,7 @@ class SparkWindow(QWidget):
             share = f"{100 * top.total / view.whole:.1f}% of the thread"
             self.tree_title.setText(f"{what} {spark.short_name(keys[0])}{more}: {share}")
         self.focus = focus
-        model = CallTreeModel(top, view, up)
+        model = CallTreeModel(top, view, up, found.mod_slots)
         self.tree.setModel(model)
         header = self.tree.header()
         header.setStretchLastSection(False)

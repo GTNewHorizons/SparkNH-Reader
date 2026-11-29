@@ -10,6 +10,8 @@ from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPersistentModelInde
 from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QFrame,
+    QGridLayout,
+    QHBoxLayout,
     QLabel,
     QStyle,
     QStyledItemDelegate,
@@ -34,6 +36,10 @@ SERIES = (
 NO_INDEX = QModelIndex()  # the default parent: the invisible root
 BAR_ROLE = Qt.ItemDataRole.UserRole + 10  # a cell's share, 0..1, drawn as a bar behind its text
 SORT_ROLE = Qt.ItemDataRole.UserRole + 11
+HEAT_ROLE = Qt.ItemDataRole.UserRole + 12  # a share of the thread, 0..1: 5% and more stands out, 10% more so
+MOD_ROLE = Qt.ItemDataRole.UserRole + 13  # the colour slot of a mod (the busiest ones get one each)
+MUTED_ROLE = Qt.ItemDataRole.UserRole + 14  # greyed: Minecraft, Forge and Java rather than a mod
+MOD_SLOTS = (0, 2, 4, 6, 5)  # the SERIES colours mods get: not the orange and amber that mean "look at this"
 OK, WARN, BAD = "ok", "warn", "bad"
 
 
@@ -103,8 +109,114 @@ def ink(widget: QWidget, theme: str) -> Ink:
     )
 
 
+class Sparkline(QWidget):
+    """A metric over the last hour (spark's 10 s points), the profile's span shaded, a guide line where it matters.
+
+    Hovering shows the value then (`tip` says what to show for a point's time)."""
+
+    HEIGHT = 38
+
+    def __init__(self, ink_of: Callable[[], Ink]) -> None:
+        super().__init__()
+        self.ink_of = ink_of
+        self.series: spark.Series | None = None
+        self.second: spark.Series | None = None  # drawn faint, on the same scale (the slowest tick by the median)
+        self.span = (0, 1)
+        self.shaded: tuple[int, int] | None = None
+        self.guide: float | None = None
+        self.floor: float | None = None  # the scale starts here at most (0 for amounts)
+        self.top: float | None = None  # and reaches this at least (the max heap)
+        self.log = False
+        self.tip: Callable[[int], str] = lambda t: ""
+        self.hover: int | None = None
+        self.setFixedHeight(self.HEIGHT)
+        self.setMouseTracking(True)
+
+    def set_series(
+        self, series: spark.Series | None, span: tuple[int, int], shaded: tuple[int, int] | None,
+        tip: Callable[[int], str], guide: float | None = None, second: spark.Series | None = None,
+        log: bool = False, floor: float | None = None, top: float | None = None,
+    ) -> None:  # fmt: skip
+        self.series, self.second, self.span, self.shaded, self.tip = series, second, span, shaded, tip
+        self.guide, self.log, self.floor, self.top = guide, log, floor, top
+        self.setVisible(series is not None)
+        self.update()
+
+    def _scale(self) -> tuple[float, float]:
+        values = list(self.series.values if self.series else []) + list(self.second.values if self.second else [])
+        values += [v for v in (self.guide, self.floor, self.top) if v is not None]
+        lo, hi = min(values), max(values)
+        if self.floor is not None:
+            lo = min(lo, self.floor)
+        if self.log:
+            lo = max(lo, 1.0)
+            return math.log10(lo), math.log10(max(hi, lo * 10))
+        return (lo, hi) if hi - lo > 1e-9 else (lo - 1, hi + 1)
+
+    def _y(self, v: float, plot: QRectF) -> float:
+        lo, hi = self._scale()
+        if self.log:
+            v = math.log10(max(v, 10**lo))
+        return plot.bottom() - (v - lo) / (hi - lo) * plot.height()
+
+    def _x(self, t: float, plot: QRectF) -> float:
+        lo, hi = self.span
+        return plot.left() + (t - lo) / max(1, hi - lo) * plot.width()
+
+    def paintEvent(self, event) -> None:
+        if self.series is None:
+            return
+        c = self.ink_of()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        plot = QRectF(self.rect()).adjusted(0, 3, -1, -3)
+        if self.shaded:
+            shade = QColor(c.primary)
+            shade.setAlpha(45)
+            a, b = (min(plot.right(), max(plot.left(), self._x(t, plot))) for t in self.shaded)
+            p.fillRect(QRectF(a, plot.top(), max(1.0, b - a), plot.height()), shade)
+        if self.guide is not None:
+            p.setPen(QPen(c.muted, 1, Qt.PenStyle.DashLine))
+            y = self._y(self.guide, plot)
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+        for series, faint in ((self.second, True), (self.series, False)):
+            if series is None:
+                continue
+            color = QColor(c.primary)
+            if faint:
+                color.setAlpha(110)
+            p.setPen(QPen(color, 1.0 if faint else 1.6))
+            points = [
+                QPointF(self._x(t, plot), self._y(v, plot)) for t, v in zip(series.times, series.values, strict=True)
+            ]
+            for a, b in zip(points, points[1:], strict=False):
+                p.drawLine(a, b)
+            if len(points) == 1:
+                p.drawEllipse(points[0], 2, 2)
+        if self.hover is not None:
+            p.setPen(QPen(c.fg, 1))
+            x = self._x(self.hover, plot)
+            p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
+
+    def mouseMoveEvent(self, event) -> None:
+        if self.series is None:
+            return
+        lo, hi = self.span
+        t = lo + max(0.0, min(1.0, event.position().x() / max(1, self.width()))) * (hi - lo)
+        times = self.series.times
+        self.hover = times[min(range(len(times)), key=lambda k: abs(times[k] - t))]
+        QToolTip.showText(event.globalPosition().toPoint(), self.tip(self.hover), self)
+        self.update()
+
+    def leaveEvent(self, event) -> None:
+        self.hover = None
+        self.update()
+
+
 class Card(QFrame):
-    """One number that matters, with a line of detail under it and a stripe saying whether it is fine."""
+    """One number that matters, the numbers that go with it, a line of detail, and its last hour as a sparkline.
+
+    A stripe on the left says whether it is fine."""
 
     def __init__(self, title: str, ink_of: Callable[[], Ink]) -> None:
         super().__init__()
@@ -112,25 +224,35 @@ class Card(QFrame):
         self.state = ""
         self.title = QLabel(title)
         self.value = QLabel("-")
+        self.more = QLabel("")  # the numbers that go with the value, next to it
         self.detail = QLabel("")
         self.detail.setWordWrap(True)
+        self.spark = Sparkline(ink_of)
+        self.spark.setVisible(False)
         points = self.value.font().pointSizeF()  # the app's style sheet sets the size: say it in one too
-        self.value.setStyleSheet(f"font-size: {points * 1.8:.1f}pt; font-weight: 600;")
-        self.title.setEnabled(False)  # greyed
-        self.detail.setEnabled(False)
+        self.value.setStyleSheet(f"font-size: {points * 1.45:.1f}pt; font-weight: 600;")
+        for label in (self.title, self.more, self.detail):
+            label.setEnabled(False)  # greyed
+        top = QHBoxLayout()
+        top.setSpacing(8)
+        top.addWidget(self.value)
+        top.addWidget(self.more, 1, Qt.AlignmentFlag.AlignBottom)
         layout = QVBoxLayout(self)
-        layout.setContentsMargins(14, 8, 10, 8)
-        layout.setSpacing(2)
+        layout.setContentsMargins(12, 6, 10, 6)
+        layout.setSpacing(1)
         layout.addWidget(self.title)
-        layout.addWidget(self.value)
+        layout.addLayout(top)
         layout.addWidget(self.detail)
         layout.addStretch(1)
-        self.setMinimumWidth(170)
+        layout.addWidget(self.spark)
+        self.setMinimumWidth(200)
 
-    def set(self, value: str, detail: str, state: str = "", label: str = "", tip: str = "") -> None:
+    def set(self, value: str, detail: str, state: str = "", label: str = "", tip: str = "", more: str = "") -> None:
         """state ok, warn or bad colours the stripe; label says the same in words, next to the title."""
         self.value.setText(value)
+        self.more.setText(more)
         self.detail.setText(detail)
+        self.detail.setVisible(bool(detail))
         self.state = state
         base = self.title.text().split("  ·  ")[0]
         self.title.setText(f"{base}  ·  {label}" if label else base)
@@ -148,6 +270,35 @@ class Card(QFrame):
         if stripe:
             p.setBrush(stripe)
             p.drawRoundedRect(QRectF(0, 0, 4, self.height()), 2, 2)
+
+
+class CardGrid(QWidget):
+    """The cards in as many columns as fit: one row of six on a wide window."""
+
+    def __init__(self, cards: list[QWidget]) -> None:
+        super().__init__()
+        self.cards = cards
+        self.grid = QGridLayout(self)
+        self.grid.setContentsMargins(0, 0, 0, 0)
+        self.grid.setSpacing(8)
+        self.columns = 0
+        self._place(3)
+
+    def _place(self, columns: int) -> None:
+        if columns == self.columns:
+            return
+        self.columns = columns
+        for card in self.cards:
+            self.grid.removeWidget(card)
+        for col in range(6):
+            self.grid.setColumnStretch(col, 1 if col < columns else 0)
+        for i, card in enumerate(self.cards):
+            self.grid.addWidget(card, i // columns, i % columns)
+
+    def resizeEvent(self, event) -> None:
+        width = event.size().width()
+        self._place(6 if width >= 1350 else 3 if width >= 640 else 2)
+        super().resizeEvent(event)
 
 
 class Findings(QLabel):
@@ -403,151 +554,40 @@ class Timeline(QWidget):
             self.picked.emit(None if self.selected == {wid} else wid)
 
 
-# The metrics charted, in this order: name in spark's metrics, title, how a value reads.
-CHARTS: list[tuple[str, str, Callable[[float], str]]] = [
-    ("tps", "TPS", lambda v: f"{v:.1f}"),
-    ("tick median", "Tick time (10 s median)", lambda v: f"{v:.0f} ms" if v < 1000 else f"{v / 1000:.1f} s"),
-    ("cpu game", "CPU, the game", lambda v: f"{100 * v:.0f}%"),
-    ("heap used", "Heap used", spark.bytes_text),
-    ("allocation", "Allocation per second", spark.bytes_text),
-    ("entities", "Entities", lambda v: f"{v:.0f}"),
-    ("tile entities", "Tile entities", lambda v: f"{v:.0f}"),
-    ("chunks", "Chunks loaded", lambda v: f"{v:.0f}"),
-    ("players", "Players", lambda v: f"{v:.0f}"),
-    ("ping", "Ping (median)", lambda v: f"{v:.0f} ms"),
-]
-
-
-class MetricsChart(QWidget):
-    """spark's metrics of the last hour as small line charts on one time axis, the profile's span shaded."""
-
-    COLUMNS, ROW, GAP, PAD = 4, 104, 12, 8
-
-    def __init__(self, ink_of: Callable[[], Ink]) -> None:
-        super().__init__()
-        self.ink_of = ink_of
-        self.charts: list[tuple[str, Callable[[float], str], spark.Series]] = []
-        self.span = (0, 1)  # epoch ms, the whole axis
-        self.shaded: tuple[int, int] | None = None
-        self.ref = (0, 0, "")  # start, end, what: for point_time
-        self.hover: float | None = None  # the time under the mouse, epoch ms: every chart shows its value then
-        self.setMouseTracking(True)
-
-    def set_metrics(self, metrics: dict[str, spark.Series], start: int, end: int, what: str, client: bool) -> None:
-        self.charts = [
-            (title, fmt, metrics[name])
-            for name, title, fmt in CHARTS
-            if name in metrics and not (client and name == "tps")
-        ]
-        if self.charts:
-            self.span = (
-                min(s.times[0] for _, _, s in self.charts),
-                max(max(s.times[-1] for _, _, s in self.charts), end if start else 0),
-            )
-        self.shaded = (start, end) if start and end > start else None
-        self.ref = (start, end, what)
-        rows = math.ceil(len(self.charts) / self.COLUMNS)
-        self.setFixedHeight(rows * (self.ROW + self.GAP))
-        self.update()
-
-    def _cell(self, i: int) -> QRectF:
-        width = (self.width() - self.GAP * (self.COLUMNS - 1)) / self.COLUMNS
-        row, col = divmod(i, self.COLUMNS)
-        return QRectF(col * (width + self.GAP), row * (self.ROW + self.GAP), width, self.ROW)
-
-    def _plot(self, cell: QRectF) -> QRectF:
-        return cell.adjusted(self.PAD, 34, -self.PAD, -self.PAD)
-
-    def _x(self, t: float, plot: QRectF) -> float:
-        lo, hi = self.span
-        return plot.left() + (t - lo) / max(1, hi - lo) * plot.width()
-
-    @staticmethod
-    def _nearest(s: spark.Series, t: float) -> int:
-        return min(range(len(s.times)), key=lambda k: abs(s.times[k] - t))
-
-    def paintEvent(self, event) -> None:
-        c = self.ink_of()
-        p = QPainter(self)
-        p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        small = p.font()
-        small.setPointSizeF(small.pointSizeF() * 0.85)
-        for i, (title, fmt, s) in enumerate(self.charts):
-            cell = self._cell(i)
-            p.setPen(Qt.PenStyle.NoPen)
-            p.setBrush(c.surface)
-            p.drawRoundedRect(cell, 6, 6)
-            plot = self._plot(cell)
-            if self.shaded:
-                shade = QColor(c.primary)
-                shade.setAlpha(40)
-                a, b = (max(plot.left(), self._x(t, plot)) for t in self.shaded)
-                p.fillRect(QRectF(a, plot.top(), max(1.0, min(b, plot.right()) - a), plot.height()), shade)
-            lo, hi = min(s.values), max(s.values)
-            if hi - lo < 1e-9:
-                lo, hi = lo - 1, hi + 1
-            points = [
-                QPointF(self._x(t, plot), plot.bottom() - (v - lo) / (hi - lo) * plot.height())
-                for t, v in zip(s.times, s.values, strict=True)
-            ]
-            p.setPen(QPen(c.series(i % len(SERIES)), 1.6))
-            for a, b in zip(points, points[1:], strict=False):
-                p.drawLine(a, b)
-            if len(points) == 1:
-                p.drawEllipse(points[0], 2, 2)
-            k = len(s.values) - 1
-            if self.hover is not None:
-                k = self._nearest(s, self.hover)
-                p.setPen(QPen(c.muted, 1, Qt.PenStyle.DashLine))
-                p.drawLine(QPointF(points[k].x(), plot.top()), QPointF(points[k].x(), plot.bottom()))
-            p.setFont(small)
-            p.setPen(c.muted)
-            p.drawText(QRectF(cell.left() + self.PAD, cell.top() + 4, cell.width() - 2 * self.PAD, 14), title)
-            p.setPen(c.fg)
-            bold = QFont(small)
-            bold.setBold(True)
-            p.setFont(bold)
-            when = f"  {self._when(s.times[k])}" if self.hover is not None else ""
-            text = f"{fmt(s.values[k])}{when}"
-            p.drawText(QRectF(cell.left() + self.PAD, cell.top() + 17, cell.width() - 2 * self.PAD, 16), text)
-            p.setPen(c.muted)
-            p.setFont(small)
-            right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignTop
-            p.drawText(QRectF(cell.left(), cell.top() + 4, cell.width() - self.PAD, 14), right, f"max {fmt(hi)}")
-
-    def _when(self, t: int) -> str:
-        start, end, what = self.ref
-        return spark.point_time(t, start, end, what)
-
-    def mouseMoveEvent(self, event) -> None:
-        pos = event.position()
-        found = next((i for i in range(len(self.charts)) if self._cell(i).contains(pos)), None)
-        hover = None
-        if found is not None:
-            plot, (lo, hi) = self._plot(self._cell(found)), self.span
-            share = min(1.0, max(0.0, (pos.x() - plot.left()) / max(1.0, plot.width())))
-            hover = lo + share * (hi - lo)
-        if hover != self.hover:
-            self.hover = hover
-            self.update()
-
-    def leaveEvent(self, event) -> None:
-        self.hover = None
-        self.update()
-
-
 class BarDelegate(QStyledItemDelegate):
-    """Cells with a share (BAR_ROLE) get a bar behind their text."""
+    """Cells with a share (BAR_ROLE) get a bar behind their text; HEAT_ROLE, MOD_ROLE and MUTED_ROLE colour it."""
 
     def __init__(self, parent, ink_of: Callable[[], Ink]) -> None:
         super().__init__(parent)
         self.ink_of = ink_of
 
+    def initStyleOption(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:
+        super().initStyleOption(option, index)
+        c = self.ink_of()
+        color = None
+        share = index.data(HEAT_ROLE)
+        if share is not None:
+            hot = heat(c, share)
+            if hot is not None:
+                color = c.readable(hot)
+                option.font.setBold(True)
+            elif share < 0.01:
+                color = c.muted
+        slot = index.data(MOD_ROLE)
+        if slot is not None:
+            color = c.readable(c.series(MOD_SLOTS[slot % len(MOD_SLOTS)]))
+        if index.data(MUTED_ROLE):
+            color = c.muted
+        if color is not None:
+            option.palette.setColor(QPalette.ColorRole.Text, color)
+
     def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:
         share = index.data(BAR_ROLE)
         if share and not option.state & QStyle.StateFlag.State_Selected:
-            color = QColor(self.ink_of().primary)
-            color.setAlpha(70)
+            c = self.ink_of()
+            hot = heat(c, index.data(HEAT_ROLE) or 0.0)
+            color = QColor(hot if hot is not None else c.primary)
+            color.setAlpha(110 if hot is not None else 70)
             rect = QRectF(option.rect).adjusted(2, 4, -2, -4)
             rect.setWidth(max(1.0, rect.width() * min(1.0, float(share))))
             painter.save()
@@ -557,6 +597,11 @@ class BarDelegate(QStyledItemDelegate):
             painter.drawRoundedRect(rect, 2, 2)
             painter.restore()
         super().paint(painter, option, index)
+
+
+def heat(c: Ink, share: float) -> QColor | None:
+    """The colour of a share of the thread that should be looked at: 10% and more, else 5% and more."""
+    return c.bad if share >= 0.10 else c.warn if share >= 0.05 else None
 
 
 # --- the call tree ------------------------------------------------------------------------------------
@@ -578,9 +623,10 @@ class CallTreeModel(QAbstractItemModel):
     COLUMNS = ("Method", "Total", "Time", "Own", "Mod")
     MIN_SHARE = 0.0005  # of the thread: smaller branches are left out
 
-    def __init__(self, top: spark.Merged, view: spark.View, up: bool) -> None:
+    def __init__(self, top: spark.Merged, view: spark.View, up: bool, mod_slots: dict[str, int] | None = None) -> None:
         super().__init__()
         self.view, self.up = view, up
+        self.mod_slots = mod_slots or {}
         self.whole = view.whole
         self.limit = view.whole * self.MIN_SHARE
         self._mods: dict[str, str] = {}
@@ -690,6 +736,15 @@ class CallTreeModel(QAbstractItemModel):
             return self.mod(last.key).replace(" (package)", "?")
         if role == BAR_ROLE and col == 1:
             return last.total / self.whole
+        if role == HEAT_ROLE and col == 1:  # Minecraft's own frames near the top hold everything: no heat there
+            muted = self.mod(last.key) in spark.NOT_MODS and not self.starts_mod(node)
+            return None if muted else last.total / self.whole
+        if role == HEAT_ROLE and col == 3 and not self.up:
+            return self.own(node) / self.whole
+        if role == MOD_ROLE and col == 4:
+            return self.mod_slots.get(self.mod(last.key))
+        if role == MUTED_ROLE and col in (0, 4):
+            return self.mod(last.key) in spark.NOT_MODS and not self.starts_mod(node)
         if role == Qt.ItemDataRole.ToolTipRole and col == 0:
             return ("\n< " if self.up else "\n> ").join(m.key for m in node.chain)
         if role == Qt.ItemDataRole.FontRole and col == 0 and self.starts_mod(node):
