@@ -245,7 +245,12 @@ def test_native_and_library_time_counts_for_the_mod_that_asked():
     p = spark.Profile(threads=[spark.Thread("Server thread", frames, [0, 4], [14])])
     view = spark.View(p, p.threads[0])
     assert view.owners() == ["a (package)", "minecraft", "a (package)", "a (package)", "java"]
-    assert view.own_by_package() == {"a (package)": 2 + 1 + 5, "minecraft": 2, "java": 4}
+    # the main thread's sleep with nothing above it: waiting for the next tick, no one's work
+    assert view.own_by_package() == {"a (package)": 2 + 1 + 5, "minecraft": 2, spark.IDLE: 4}
+    own = view.own_by_method()
+    assert own["libc.so.6.fsync in FileDescriptor.sync"] == 5 and own[spark.WAITING_TICK] == 4
+    assert view.drill_key("libc.so.6.fsync in FileDescriptor.sync") == "java.io.FileDescriptor.sync"
+    assert view.drill_key(spark.WAITING_TICK) == "java.lang.Thread.sleep"
 
 
 def test_readable_method_names(monkeypatch):
@@ -396,7 +401,9 @@ def test_client_frame_limit_is_headroom(monkeypatch):
     ]
     p = spark.Profile(client=True, threads=[spark.Thread("Client thread", frames, [0], [20])])
     view = spark.View(p, p.threads[0])
-    assert view.own_by_package()["Angelica"] == 14  # LWJGL is a library: its time counts for its caller
+    # the frame limiter's sleep is headroom, not Angelica's work; LWJGL's time otherwise counts for its caller
+    assert view.own_by_package()["Angelica"] == 2 and view.own_by_package()[spark.IDLE] == 12
+    assert view.own_by_method()[spark.WAITING_FRAME] == 12
     parts = {label: total for label, (total, _) in spark.tick_parts(view).items()}
     assert parts == {spark.IDLE: 12, "rendering": 8}
     found = [f"[{f.level}] {f.text}" for f in spark.findings(p, view)]
@@ -702,3 +709,30 @@ def test_right_after_startup_and_catching_up():
     assert "up 2m40s (Java 4m00s, loading included)" in header
     p.uptime_ms = 30 * 60_000
     assert not any("finished starting" in f.text for f in spark.findings(p, None))
+
+
+def test_waiting_for_another_thread_and_sleeping_in_work():
+    frames = [
+        spark.Frame("net.minecraft.server.MinecraftServer", "tick", 0, [10], [1, 4]),
+        spark.Frame("betterquesting.SaveLoadHandler", "saveDatabases", 0, [6], [2]),
+        spark.Frame("java.util.concurrent.FutureTask", "get", 0, [6], [3]),
+        spark.Frame("libc.so.6", "pthread_cond_wait", 0, [6], []),
+        spark.Frame("net.minecraft.world.WorldServer", "saveAllChunks", 0, [4], [5]),  # world saving
+        spark.Frame("java.lang.Thread", "sleep", 0, [4], []),  # a sleep inside work stalls the tick
+    ]
+    p = spark.Profile(threads=[spark.Thread("Server thread", frames, [0], [10])])
+    view = spark.View(p, p.threads[0])
+    own = view.own_by_method()
+    assert own == {
+        "waiting for another thread in SaveLoadHandler.saveDatabases": 6,
+        "sleeping in WorldServer.saveAllChunks": 4,
+    }
+    assert (
+        view.drill_key("waiting for another thread in SaveLoadHandler.saveDatabases")
+        == "betterquesting.SaveLoadHandler.saveDatabases"
+    )
+    assert spark.IDLE not in view.own_by_package()  # real stalls: they stay with who waits
+    worker = spark.Profile(
+        threads=[spark.Thread("Worker", [spark.Frame("java.lang.Thread", "sleep", 0, [3], [])], [0], [3])]
+    )
+    assert spark.View(worker, worker.threads[0]).own_by_method() == {spark.SLEEPING: 3}

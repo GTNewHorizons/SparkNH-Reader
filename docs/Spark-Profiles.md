@@ -126,6 +126,12 @@ what grew, which is how a leak shows.
   `<package> (package)`.
 - **Own time per mod:** time in libraries (Java, netty, fastutil, guava, LWJGL…) and native code counts for the
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
+- **Waiting:** the main thread's sleep until the next tick (or, on a client, the next frame) is listed as
+  "waiting between ticks (headroom)", not as work: with async-profiler that time otherwise lands on a native frame
+  like `libc.so.6`. Blocking on another thread (a lock, `FutureTask.get`…) or sleeping inside work is a real
+  stall: it shows as "waiting for another thread in …" / "sleeping in …" with the method that waits, and counts
+  for that method's mod. Other native frames are named after the Java method they serve:
+  `libc.so.6.fsync in FileDescriptor.sync`.
 - **Pack versions:** recent spark versions list the mods, so the header names GregTech, the NH Coremod, GTNH Lib,
   Hodgepodge, Angelica and lwjgl3ify with their versions.
 - **Units:** binary, and written so: `-Xmx20G` reads 20 GiB.

@@ -114,6 +114,11 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> D
         return owners[key]
 
     methods = [(k, mod(k), own.get(k, 0.0), t) for k, t in total.items() if t > 0]
+    # Own time listed under what it waits for (or a native frame with its Java caller): rows of their own.
+    for label, mine in own.items():
+        if label not in total and mine > 0:
+            owner = spark.IDLE if label in spark.IDLE_LABELS else mod(view.drill_key(label))
+            methods.append((label, owner, mine, mine))
     top: dict[str, tuple[str, float]] = {}
     for key, owner, mine, _ in methods:
         if mine > top.get(owner, ("", 0.0))[1]:
@@ -1080,11 +1085,14 @@ class SparkWindow(QWidget):
     def _show_methods(self, found: Digest) -> None:
         whole = found.view.whole
         rows = []
+        view = found.view
         for key, mod, own, total in found.methods:
-            base = mod in spark.NOT_MODS
+            base, idle = mod in spark.NOT_MODS, mod == spark.IDLE
+            drill = view.drill_key(key)
+            name = key if drill != key else spark.short_name(key)  # a wait or a native frame: its label as it is
             rows.append([
-                _item(spark.short_name(key), data=key, tip=key, muted=base),
-                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=own / whole),
+                _item(name, data=drill, tip=key if drill == key else f"{key}\n(looks into {drill})", muted=base),
+                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=None if idle else own / whole),
                 _item(f"{100 * total / whole:.1f}%", total, total / whole, heat=None if base else total / whole),
                 _item(mod.replace(" (package)", "?"), slot=found.mod_slots.get(mod), muted=base),
             ])  # fmt: skip
@@ -1094,9 +1102,9 @@ class SparkWindow(QWidget):
         whole = found.view.whole
         rows = [
             [
-                _item(mod.replace(" (package)", "?"), data=mod, slot=found.mod_slots.get(mod)),
-                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=own / whole),
-                _item(spark.short_name(key) if key else "", tip=key),
+                _item(mod.replace(" (package)", "?"), data=mod, slot=found.mod_slots.get(mod), muted=mod == spark.IDLE),
+                _item(f"{100 * own / whole:.1f}%", own, own / whole, heat=None if mod == spark.IDLE else own / whole),
+                _item(key if found.view.drill_key(key) != key else spark.short_name(key) if key else "", tip=key),
             ]
             for mod, own, key in found.mods
         ]

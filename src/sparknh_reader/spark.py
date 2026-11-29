@@ -811,7 +811,7 @@ _CHARGED = {
     "native code",
 }  # fmt: skip
 HYBRID = {"thermos", "crucible", "bukkit"}
-NOT_MODS = _CHARGED | HYBRID | {"forge", "minecraft", "launcher"}
+NOT_MODS = _CHARGED | HYBRID | {"forge", "minecraft", "launcher", "waiting (headroom)"}
 _TLDS = {"com", "net", "org", "io", "me", "de", "dev", "gg", "fr", "it", "ru", "cn", "xyz", "info", "club", "uk"}
 
 
@@ -873,6 +873,8 @@ class View:
             for c in f.children:
                 self.parent[c] = i
         self._owners: list[str] | None = None
+        self._waits: list[tuple[str, str]] | None = None
+        self._labels: dict[str, str] | None = None
         self._merged = {f.key: f.source for f in thread.frames if f.source}
 
     def mod(self, key: str) -> str:
@@ -883,9 +885,20 @@ class View:
         return max(0.0, self.total[i] - sum(self.total[c] for c in self.thread.frames[i].children))
 
     def own_by_method(self) -> dict[str, float]:
+        """Own time per method; waiting and native frames under the labels own_label gives them."""
         out: dict[str, float] = defaultdict(float)
+        labels: dict[str, str] = {}
+        waits = self.waits()
         for i, f in enumerate(self.thread.frames):
-            out[f.key] += self.own(i)
+            own = self.own(i)
+            if not own:
+                continue
+            label = self.own_label(i)
+            out[label] += own
+            if label != f.key:
+                kind, who = waits[i]
+                labels[label] = who if kind else self._java_above(i) or f.key
+        self._labels = labels
         return out
 
     def owners(self) -> list[str]:
@@ -913,10 +926,86 @@ class View:
         return self._owners
 
     def own_by_package(self) -> dict[str, float]:
+        """Own time per mod; the main thread's wait for the next tick (or frame) is no one's work: a row of its own."""
         out: dict[str, float] = defaultdict(float)
+        waits = self.waits()
         for i, owner in enumerate(self.owners()):
-            out[owner] += self.own(i)
+            out[IDLE if waits[i][0] == "idle" else owner] += self.own(i)
         return out
+
+    def waits(self) -> list[tuple[str, str]]:
+        """Per frame, the wait it is part of: ("idle", the sleeping frame) for the main thread's wait for the next
+        tick or frame (any thread's sleep when it is not the main one), ("wait", who waits) for blocking on another
+        thread or a sleep inside work, ("", "") for none. Same rule as TICK_PARTS: a sleep inside work is that work."""
+        if self._waits is None:
+            frames = self.thread.frames
+            out = [("", "")] * len(frames)
+            stack: list[tuple[int, str | None, tuple[str, str]]] = [(r, None, ("", "")) for r in self.thread.roots]
+            while stack:
+                i, label, wait = stack.pop()
+                f = frames[i]
+                found = next((name for name, wanted in TICK_PARTS if wanted(f)), None)
+                if found and (found != IDLE or label is None):
+                    label = found
+                if not wait[0]:
+                    if found == IDLE and label == IDLE:
+                        wait = ("idle", f.key)
+                    elif found == IDLE or f.key.startswith(_BLOCKING):
+                        wait = ("wait", self._waiter(i))
+                out[i] = wait
+                stack += [(c, label, wait) for c in f.children]
+            self._waits = out
+        return self._waits
+
+    def _waiter(self, i: int) -> str:
+        """Who is waiting: the nearest caller that is not Java's own (or the OS's) code."""
+        frames = self.thread.frames
+        while i >= 0:
+            cls = frames[i].cls
+            if not is_native(cls) and not cls.startswith(_JDK):
+                return frames[i].key
+            i = self.parent[i]
+        return ""
+
+    def _java_above(self, i: int) -> str:
+        frames = self.thread.frames
+        while i >= 0 and is_native(frames[i].cls):
+            i = self.parent[i]
+        return frames[i].key if i >= 0 else ""
+
+    def own_label(self, i: int) -> str:
+        """What a frame's own time is listed as: its method, or what it waits for, or a native frame with the Java
+        method it serves (async-profiler puts the time on the OS call at the bottom)."""
+        kind, who = self.waits()[i]
+        main = self.thread.name.lower() in ("server thread", "client thread")
+        if kind == "idle":
+            if not main:
+                return SLEEPING
+            return WAITING_FRAME if self.profile.client else WAITING_TICK
+        if kind == "wait":
+            sleeping = self.thread.frames[i].key.startswith("java.lang.Thread.sleep") or any(
+                self.thread.frames[j].key.startswith("java.lang.Thread.sleep") for j in self._chain(i)
+            )
+            what = "sleeping in" if sleeping else "waiting for another thread in"
+            return f"{what} {short_name(who)}" if who else what.rpartition(" in")[0]
+        f = self.thread.frames[i]
+        if is_native(f.cls):
+            java = self._java_above(i)
+            return f"{short_name(f.key)} in {short_name(java)}" if java else f.key
+        return f.key
+
+    def _chain(self, i: int) -> list[int]:
+        out = []
+        while i >= 0:
+            out.append(i)
+            i = self.parent[i]
+        return out
+
+    def drill_key(self, label: str) -> str:
+        """The method to look into for an own-time row: the row's own, or the one waiting, or the Java caller."""
+        if self._labels is None:
+            self.own_by_method()
+        return self._labels.get(label, label)
 
     def total_by_method(self) -> dict[str, float]:
         """Time spent in each method including what it called; recursion is counted once."""
@@ -1040,7 +1129,7 @@ def short_name(key: str) -> str:
     """Class.method without the package, to keep trees narrow."""
     cls, _, method = key.rpartition(".")
     if is_native(cls):  # library path and symbol
-        return key.rpartition("/")[2]
+        return key.rpartition("/")[2].removeprefix("native.")
     return f"{cls.rpartition('.')[2]}.{method}" if cls else key
 
 
@@ -1549,6 +1638,18 @@ OPIS_TIMERS = {
 }  # fmt: skip
 _OPIS_HOOKS = "mcp.mobius.mobiuscore.profiler.ProfilerSection."
 IDLE = "waiting (headroom)"  # for the next tick, or on a client for the next frame (frame limit or vsync)
+WAITING_TICK = "waiting between ticks (headroom)"
+WAITING_FRAME = "waiting for the next frame (headroom)"
+SLEEPING = "sleeping"  # a thread other than the main one, with nothing to do
+IDLE_LABELS = (WAITING_TICK, WAITING_FRAME, SLEEPING)
+# Blocking on another thread: the time is real for the thread that waits, but it is the other thread's work.
+_BLOCKING = (
+    "java.util.concurrent.locks.LockSupport.park", "sun.misc.Unsafe.park", "jdk.internal.misc.Unsafe.park",
+    "java.lang.Object.wait", "java.lang.Thread.join", "java.util.concurrent.FutureTask.get",
+    "java.util.concurrent.CountDownLatch.await", "java.util.concurrent.CompletableFuture.get",
+    "java.util.concurrent.CompletableFuture.join",
+)  # fmt: skip
+_JDK = ("java.", "javax.", "jdk.", "sun.", "com.sun.")
 _FRAME_WAITS = ("FramePacer.beforePresent", "Display.sync")  # Angelica's frame pacer, vanilla's frame limit
 GPU = "waiting for the GPU"
 TICK_PARTS: list[tuple[str, Callable[[Frame], bool]]] = [
@@ -1659,8 +1760,8 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
             f"An Opis profiling run was on while spark recorded: Opis's timers take {_pct(cost, whole).strip()}"
             f" {of} and slow what they time (tile entities, events); record again without one"
         )
-    # A frame limiter's sleep, or waiting on the graphics card, is no work of the mod that waits.
-    waits = [parts.get(label, (0.0, {}))[1] for label in (IDLE, GPU)]
+    # Waiting on the graphics card is no work of the mod that waits (the frame limiter is out of own_by_package).
+    waits = [parts.get(GPU, (0.0, {}))[1]]
     busy = {mod: value - sum(w.get(mod, 0.0) for w in waits) for mod, value in view.own_by_package().items()}
     for mod, value in sorted(busy.items(), key=lambda kv: -kv[1]):
         if value < whole * 0.15:
