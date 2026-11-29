@@ -132,12 +132,12 @@ def _make_ink(pal: QPalette, theme: str) -> Ink:
 
 
 class Sparkline(QWidget):
-    """A metric over the last hour (spark's 10 s points): its scale on the left, time under it from the start of the
-    profile (or before the report), the profile's span shaded, a guide line where it matters.
+    """A metric over the last hour (spark's 10 s points): its scale on the left, a faint time grid, the profile's span
+    shaded, a guide line where it matters.
 
     Hovering shows the values then (`tip` says what to show for a point's time)."""
 
-    HEIGHT, LEFT, BOTTOM = 66, 46, 13
+    HEIGHT, LEFT, MARGIN = 56, 46, 7  # MARGIN: room above and below the plot for half a scale label
 
     def __init__(self, ink_of: Callable[[], Ink]) -> None:
         super().__init__()
@@ -146,7 +146,7 @@ class Sparkline(QWidget):
         self.second: spark.Series | None = None  # drawn faint, on the same scale (the slowest tick by the median)
         self.span = (0, 1)
         self.shaded: tuple[int, int] | None = None
-        self.ref = 0  # time 0 on the axis: the profile's start, or when the report was taken
+        self.ref = 0  # the time grid counts from here: the profile's start, or when the report was taken
         self.guide: float | None = None
         self.floor: float | None = None  # the scale starts here at most (0 for amounts)
         self.top: float | None = None  # and reaches this at least (the max heap)
@@ -178,7 +178,7 @@ class Sparkline(QWidget):
         return (lo, hi) if hi - lo > 1e-9 else (lo - 1, hi + 1)
 
     def _plot(self) -> QRectF:
-        return QRectF(self.LEFT, 3, self.width() - self.LEFT - 2, self.height() - self.BOTTOM - 5)
+        return QRectF(self.LEFT, self.MARGIN, self.width() - self.LEFT - 2, self.height() - 2 * self.MARGIN)
 
     def _y(self, v: float, plot: QRectF) -> float:
         lo, hi = self._scale()
@@ -198,14 +198,6 @@ class Sparkline(QWidget):
         step = next(s for s in (60_000, 300_000, 600_000, 1_800_000) if (hi - lo) / s <= 8)
         first = self.ref + math.ceil((lo - self.ref) / step) * step
         return list(range(int(first), int(hi) + 1, step))
-
-    @staticmethod
-    def _rel(ms: float) -> str:
-        if abs(ms) < 500:
-            return "0"
-        sign = "-" if ms < 0 else "+"
-        s = abs(ms) / 1000
-        return f"{sign}{s / 60:.0f}m" if s >= 90 else f"{sign}{s:.0f}s"
 
     def paintEvent(self, event) -> None:
         if self.series is None:
@@ -237,20 +229,11 @@ class Sparkline(QWidget):
             p.setPen(QPen(c.muted, 1, Qt.PenStyle.DashLine))
             y = self._y(self.guide, plot)
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
-        # time: faint lines, labelled where there is room
-        labelled = -1e9
+        # time: faint lines only (the tooltip says when)
+        p.setPen(QPen(grid, 1))
         for t in self._marks():
             x = self._x(t, plot)
-            p.setPen(QPen(grid, 1))
             p.drawLine(QPointF(x, plot.top()), QPointF(x, plot.bottom()))
-            if x - labelled >= 40 and x + 12 <= self.width():
-                p.setPen(c.muted)
-                p.drawText(
-                    QRectF(x - 20, plot.bottom() + 2, 40, self.BOTTOM),
-                    Qt.AlignmentFlag.AlignCenter,
-                    self._rel(t - self.ref),
-                )
-                labelled = x
         for series, faint in ((self.second, True), (self.series, False)):
             if series is None:
                 continue
