@@ -66,6 +66,14 @@ def detected() -> list[str]:
     return found or ["claude"]
 
 
+def agent_home(agent: str) -> Path:
+    """An agent's own user folder, with its settings and global instructions."""
+    if agent == "codex":
+        base = os.environ.get("CODEX_HOME")
+        return Path(base).expanduser() if base else _home() / ".codex"
+    return skills_dir(agent).parent
+
+
 def installed(agent: str) -> bool:
     return (skills_dir(agent) / SKILL / "SKILL.md").is_file()
 
