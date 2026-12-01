@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QSplitter,
     QTableView,
     QTabWidget,
+    QToolButton,
     QTreeView,
     QVBoxLayout,
     QWidget,
@@ -331,6 +332,14 @@ class SparkWindow(QWidget):
         top = QHBoxLayout()
         top.addWidget(self.source, 1)
         top.addWidget(load)
+        self.settings_button: QToolButton | None = None
+        if callable(getattr(host, "open_settings", None)):  # the standalone app; NH Workbench has its own settings
+            self.settings_button = QToolButton()
+            self.settings_button.setText("⚙")
+            self.settings_button.setToolTip("Settings")
+            self.settings_button.setAutoRaise(True)
+            self.settings_button.clicked.connect(lambda: host.open_settings(self))
+            top.addWidget(self.settings_button)
 
         self.threads = QComboBox()
         self.threads.setToolTip("The thread the tabs and the report show")
@@ -681,6 +690,19 @@ class SparkWindow(QWidget):
         self._fill_compare()
         self._show_keys()
         super().showEvent(event)
+
+    def restyle(self) -> None:
+        """Show everything again in the host's current theme and text size, after the host changed them."""
+        for table in self.findChildren(Table):
+            table.verticalHeader().setDefaultSectionSize(table.fontMetrics().height() + 8)
+        if self.digest is not None:
+            self._show_digest(self.digest)
+        elif self.heap is not None:
+            self._show_heap()
+        self.highlighter.rehighlight()
+        self._show_keys()
+        for widget in self.findChildren(QWidget):
+            widget.update()
 
     def letters(self) -> dict[str, str]:
         """The host's keys, read each time: a change there applies at once."""

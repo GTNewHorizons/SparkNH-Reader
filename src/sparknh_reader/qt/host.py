@@ -1,4 +1,8 @@
-"""What the spark window needs of the app it runs in: NH Workbench's main window, or the standalone app."""
+"""What the spark window needs of the app it runs in: NH Workbench's main window, or the standalone app.
+
+Optional: `open_settings(window)`. A host that has it gets a ⚙ button next to Load that calls it; after changing
+the theme or text size it calls `window.restyle()`. NH Workbench leaves it out: it has its own Settings.
+"""
 
 import concurrent.futures
 from collections.abc import Callable, Coroutine

@@ -1,0 +1,190 @@
+"""The standalone app's settings: the TOML file, and the dialog its ⚙ button opens.
+
+The file is in the user's config folder, all of it optional:
+
+    theme = "nord"        # a Textual theme name, or "system" for Qt's own colours
+    font_size = 12        # points; 0 or left out: the default
+    [keys]
+    spark_calls = "t"     # an action id from sparknh_reader.keys -> its letter
+
+Saving from the dialog writes the file anew: comments in it are not kept.
+"""
+
+import json
+import tomllib
+from dataclasses import dataclass, field, replace
+from importlib import metadata
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QUrl
+from PySide6.QtGui import QDesktopServices
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDialog,
+    QDialogButtonBox,
+    QFormLayout,
+    QGroupBox,
+    QHBoxLayout,
+    QLabel,
+    QLineEdit,
+    QPushButton,
+    QSpinBox,
+    QVBoxLayout,
+    QWidget,
+)
+
+from .. import keys as spark_keys
+from . import theme as themes
+
+# The keys the desktop window uses; the rest are NH Workbench's terminal UI's.
+DESKTOP_KEYS = [a for a in spark_keys.ACTIONS if "(terminal UI)" not in a.label]
+REPO = "https://github.com/GTNewHorizons/SparkNH-Reader"
+
+
+@dataclass
+class Settings:
+    theme: str = themes.DEFAULT
+    font_size: int = 0  # 0: the theme module's default
+    keys: dict[str, str] = field(default_factory=dict)
+
+
+def load_settings(path: Path) -> tuple[Settings, list[str]]:
+    """The settings in path (the defaults when it is missing), and what was wrong in it, for the user."""
+    try:
+        data = tomllib.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return Settings(), []
+    except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
+        return Settings(), [f"{path} could not be read, the defaults are used: {e}"]
+    problems = []
+    settings = Settings()
+    theme = data.get("theme", settings.theme)
+    if isinstance(theme, str) and theme in themes.THEMES:
+        settings.theme = theme
+    else:
+        problems.append(f"theme: {theme!r} is not one of {', '.join(themes.THEMES)}")
+    size = data.get("font_size", 0)
+    if isinstance(size, int) and not isinstance(size, bool) and 0 <= size <= 40:
+        settings.font_size = size
+    else:
+        problems.append(f"font_size: {size!r} is not a number of points")
+    keys = data.get("keys", {})
+    known = {a.id for a in spark_keys.ACTIONS}
+    for action, letter in keys.items() if isinstance(keys, dict) else ():
+        if action not in known:
+            problems.append(f"keys.{action}: no such action ({', '.join(sorted(known))})")
+        elif not isinstance(letter, str):
+            problems.append(f"keys.{action}: not a letter")
+        elif error := spark_keys.letter_error(letter):
+            problems.append(f"keys.{action}: {error}")
+        else:
+            settings.keys[action] = letter
+    return settings, problems
+
+
+def save_settings(path: Path, settings: Settings) -> None:
+    """Write the settings that differ from the defaults (raises OSError)."""
+    lines = [f"theme = {json.dumps(settings.theme)}"]  # a JSON string is a valid TOML basic string
+    if settings.font_size:
+        lines.append(f"font_size = {settings.font_size}")
+    if settings.keys:
+        lines += ["", "[keys]", *(f"{action} = {json.dumps(k)}" for action, k in sorted(settings.keys.items()))]
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+
+def version() -> str:
+    try:
+        return metadata.version("sparknh-reader")
+    except metadata.PackageNotFoundError:
+        return "(not installed)"
+
+
+def open_folder(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
+
+
+class SettingsDialog(QDialog):
+    """Theme, text size and keys, plus the folders the app keeps its files in. `chosen()` once accepted."""
+
+    def __init__(self, settings: Settings, config_file: Path, cache: Path, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setWindowTitle("Settings - SparkNH Reader")
+        self.settings = settings
+
+        self.theme = QComboBox()
+        for name, label in themes.THEMES.items():
+            self.theme.addItem(label, name)
+        self.theme.setCurrentIndex(max(0, self.theme.findData(themes.theme_name(settings.theme))))
+        self.font_size = QSpinBox()
+        self.font_size.setRange(0, 40)
+        self.font_size.setSuffix(" pt")
+        self.font_size.setSpecialValueText(f"Default ({themes.FONT_SIZE} pt)")
+        self.font_size.setValue(settings.font_size)
+        look = QGroupBox("Appearance")
+        form = QFormLayout(look)
+        form.addRow("Theme", self.theme)
+        form.addRow("Text size", self.font_size)
+
+        self.letters: dict[str, QLineEdit] = {}
+        keys = QGroupBox("Keys")
+        form = QFormLayout(keys)
+        for action in DESKTOP_KEYS:
+            edit = QLineEdit(settings.keys.get(action.id, ""))
+            edit.setMaxLength(1)
+            edit.setPlaceholderText(action.letter)
+            edit.setFixedWidth(edit.fontMetrics().horizontalAdvance("MM") + 16)
+            edit.textChanged.connect(self._check)
+            self.letters[action.id] = edit
+            label = action.label.removeprefix("spark: ")
+            form.addRow(label[:1].upper() + label[1:], edit)  # not capitalize(): it would make LLM "llm"
+        self.problem = QLabel()
+        self.problem.setStyleSheet(f"color: {themes.WARNING};")
+        self.problem.hide()
+        form.addRow(self.problem)
+
+        folders = QGroupBox("Files")
+        row = QHBoxLayout(folders)
+        settings_folder = QPushButton("Open the settings folder")
+        settings_folder.setToolTip(str(config_file.parent))
+        settings_folder.clicked.connect(lambda: open_folder(config_file.parent))
+        cache_folder = QPushButton("Open the saved profiles folder")
+        cache_folder.setToolTip(str(cache / "spark"))
+        cache_folder.clicked.connect(lambda: open_folder(cache / "spark"))
+        row.addWidget(settings_folder)
+        row.addWidget(cache_folder)
+        row.addStretch(1)
+
+        about = QLabel(f'SparkNH Reader {version()} · <a href="{REPO}">{REPO.removeprefix("https://")}</a>')
+        about.setOpenExternalLinks(True)
+        about.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
+        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
+        self.buttons.accepted.connect(self.accept)
+        self.buttons.rejected.connect(self.reject)
+
+        layout = QVBoxLayout(self)
+        for widget in (look, keys, folders, about, self.buttons):
+            layout.addWidget(widget)
+
+    def _letters(self) -> dict[str, str]:
+        """Each desktop action's letter as typed, its default when left empty."""
+        return {a.id: self.letters[a.id].text() or a.letter for a in DESKTOP_KEYS}
+
+    def _check(self) -> None:
+        """Two actions on one key can't both work: say so, and keep Save off until it is fixed."""
+        by_letter: dict[str, list[str]] = {}
+        for action, letter in self._letters().items():
+            by_letter.setdefault(letter, []).append(action)
+        clashes = [letter for letter, actions in by_letter.items() if len(actions) > 1]
+        if clashes:
+            self.problem.setText(f"More than one action on {', '.join(repr(k) for k in clashes)}")
+        self.problem.setVisible(bool(clashes))
+        self.buttons.button(QDialogButtonBox.StandardButton.Save).setEnabled(not clashes)
+
+    def chosen(self) -> Settings:
+        """The settings as picked: keys only where they differ from the defaults, others kept as they were."""
+        keys = {k: v for k, v in self.settings.keys.items() if k not in self.letters}  # the terminal UI's
+        defaults = {a.id: a.letter for a in DESKTOP_KEYS}
+        keys |= {action: letter for action, letter in self._letters().items() if letter != defaults[action]}
+        return replace(self.settings, theme=self.theme.currentData(), font_size=self.font_size.value(), keys=keys)

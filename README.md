@@ -32,8 +32,10 @@ them lists the options. More in [docs/Spark-Profiles.md](docs/Spark-Profiles.md)
 
 ### Desktop settings
 
-Optional, in `config.toml` in the user's config folder (`%LOCALAPPDATA%\sparknh-reader` on Windows,
-`~/.config/sparknh-reader` on Linux, `~/Library/Application Support/sparknh-reader` on macOS):
+The ⚙ button next to Load sets the theme, the text size and the keys, and opens the settings and saved profiles
+folders. Changes apply at once. They're kept in `config.toml` in the user's config folder
+(`%LOCALAPPDATA%\sparknh-reader` on Windows, `~/.config/sparknh-reader` on Linux,
+`~/Library/Application Support/sparknh-reader` on macOS), which can also be edited by hand:
 
 ```toml
 theme = "nord"      # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"

@@ -77,3 +77,79 @@ def test_bad_settings_are_told(tmp_path, monkeypatch):
     finally:
         window.close()
         host.loop.stop()
+
+
+def test_settings_save_and_load_back(tmp_path):
+    from sparknh_reader.qt import settings as config
+
+    path = tmp_path / "sub" / "config.toml"
+    wanted = config.Settings(theme="dracula", font_size=14, keys={"spark_callers": "k", "spark_copy": '"'})
+    config.save_settings(path, wanted)
+    assert config.load_settings(path) == (wanted, [])
+    config.save_settings(path, config.Settings())
+    assert path.read_text(encoding="utf-8") == f'theme = "{theme.DEFAULT}"\n'
+
+
+def test_settings_dialog(tmp_path):
+    from PySide6.QtWidgets import QDialogButtonBox
+
+    from sparknh_reader.qt import settings as config
+
+    QApplication.instance() or QApplication([])
+    start = config.Settings(keys={"spark_leave": "x", "spark_copy": "p"})  # spark_leave: the terminal UI's
+    dialog = config.SettingsDialog(start, tmp_path / "config.toml", tmp_path / "cache")
+    save = dialog.buttons.button(QDialogButtonBox.StandardButton.Save)
+    assert dialog.letters["spark_copy"].text() == "p" and "spark_leave" not in dialog.letters
+    dialog.theme.setCurrentIndex(dialog.theme.findData("nord"))
+    dialog.font_size.setValue(13)
+    dialog.letters["spark_calls"].setText("c")  # the default of spark_callers
+    assert not save.isEnabled() and "'c'" in dialog.problem.text()
+    dialog.letters["spark_callers"].setText("k")
+    assert save.isEnabled() and dialog.problem.isHidden()
+    dialog.letters["spark_copy"].setText("")  # back to its default: no longer stored
+    assert dialog.chosen() == config.Settings(
+        "nord", 13, {"spark_leave": "x", "spark_calls": "c", "spark_callers": "k"}
+    )
+
+
+def test_the_cog_applies_and_saves_the_settings(tmp_path, monkeypatch):
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: (spark.parse(profile_bytes()), source))
+    path = tmp_path / "config.toml"
+    host, window = desktop.start(["sparknh-reader-desktop", "lag.sparkprofile"], path)
+    try:
+        assert window.settings_button is not None and window.settings_button.isVisible()
+        wait_for(lambda: window.digest is not None)
+        opened = []
+
+        def exec_(dialog):
+            opened.append(dialog)
+            dialog.theme.setCurrentIndex(dialog.theme.findData("gruvbox"))
+            dialog.letters["spark_copy"].setText("p")
+            return desktop.QDialog.DialogCode.Accepted
+
+        monkeypatch.setattr(desktop.SettingsDialog, "exec", exec_)
+        window.settings_button.click()
+        assert len(opened) == 1 and host.theme_name == "gruvbox" and host.key_letters()["spark_copy"] == "p"
+        assert window.ink().fg == QApplication.palette().text().color()  # painted with the new palette
+        assert "(p)" in window.copy_button.text()
+        assert 'theme = "gruvbox"' in path.read_text(encoding="utf-8")
+    finally:
+        window.close()
+        host.loop.stop()
+        theme.apply(QApplication.instance(), theme.DEFAULT)  # the app's palette, for the tests after this one
+
+
+def test_hosts_without_settings_get_no_cog():
+    from sparknh_reader.qt.window import SparkWindow
+
+    class Bare(desktop.StandaloneHost):
+        open_settings = None
+
+    QApplication.instance() or QApplication([])
+    host = Bare(desktop.Settings())
+    window = SparkWindow(host)
+    try:
+        assert window.settings_button is None
+    finally:
+        window.close()
+        host.loop.stop()
