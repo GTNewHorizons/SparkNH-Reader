@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
 
-from .. import app_name, cache_dir, update
+from .. import app_name, cache_dir, shortcut, update
 from .. import keys as spark_keys
 from . import theme as themes
 from .asyncloop import AsyncLoop
@@ -47,7 +47,7 @@ class _Bridge(QObject):
 
 
 def icon() -> QIcon:
-    return QIcon(str(resources.files(__package__).joinpath("icon.svg")))
+    return QIcon(str(resources.files("sparknh_reader").joinpath("icons", "icon.svg")))
 
 
 class UpdateBar(QFrame):
@@ -198,6 +198,28 @@ def setup_logging() -> Path:
     return path
 
 
+def offer_shortcut(window: SparkWindow) -> None:
+    """Once, for a uv tool install without one: offer the menu entry (a checkout's venv is never asked)."""
+    marker = cache_dir() / "shortcut-offered"
+    if not shortcut.supported() or marker.exists() or shortcut.exists() or update.install_info() is None:
+        return
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    except OSError:
+        return  # it would be asked at every start
+    menu = shortcut.menu_name()
+    answer = QMessageBox.question(
+        window, TITLE, f"Add {TITLE} to the {menu}, to open it like any other app?\n\n(Settings ⚙ can do it later.)"
+    )
+    if answer == QMessageBox.StandardButton.Yes:
+        try:
+            shortcut.install()
+            window._say(f"Added {TITLE} to the {menu}.")
+        except OSError as e:
+            QMessageBox.warning(window, TITLE, f"Could not add it to the {menu}: {e}")
+
+
 def start(argv: list[str], settings_path: Path | None = None) -> tuple[StandaloneHost, SparkWindow]:
     """Set the app up and open the window, loading the link or file given on the command line, if any."""
     app = QApplication.instance() or QApplication(argv)
@@ -218,6 +240,7 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
             window._say(f"Updated to SparkNH Reader {update.current_version()}.")
         else:
             _show_text(window, TITLE, "The update failed: this is still the version from before.", log_text[-3000:])
+    offer_shortcut(window)
     if len(argv) > 1:
         window.source.setEditText(argv[1])
         window.load()

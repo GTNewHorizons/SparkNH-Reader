@@ -21,13 +21,17 @@ sparknh-reader-desktop
 
 `sparknh-reader-desktop LINK_OR_FILE` opens that profile straight away. On Linux, Qt needs `libxcb-cursor0`.
 
+At its first start the app offers to add itself to the Start menu (Windows) or the app menu (Linux); Settings ⚙
+can add or remove it later, and so can `sparknh-reader install-shortcut [--remove]`.
+
 The command line only, no install:
 
 ```
 uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
 ```
 
-The commands: `summary`, `tree`, `callers`, `compare`, and `install-skill` for coding agents. `--help` after any of
+The commands: `summary`, `tree`, `callers`, `compare`, `install-skill` for coding agents, `update` and
+`install-shortcut`. `--help` after any of
 them lists the options. More in [docs/Spark-Profiles.md](docs/Spark-Profiles.md).
 
 ### Desktop settings
@@ -68,6 +72,7 @@ uv run ruff check . && uv run ruff format --check .
 PyCharm run configurations are in `.run/`: Desktop UI, Summary (asks for a link or file) and Tests.
 
 `scripts/gen_mod_packages.py` regenerates the package → mod table from a pack's jars.
+`scripts/gen_icon.py` regenerates `icons/icon.ico` (the Windows shortcut's icon) from `icons/icon.svg`.
 
 ## Releasing
 

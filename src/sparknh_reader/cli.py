@@ -177,3 +177,22 @@ def update_command(
         raise typer.Exit(1)
     log = update.start_helper(command, None, os.getpid())
     out.print(f"Updating once this command exits; the log goes to {log}", soft_wrap=True)
+
+
+@app.command("install-shortcut")
+def install_shortcut(
+    remove: Annotated[bool, typer.Option("--remove", help="Remove the entry instead.")] = False,
+) -> None:
+    """Add the desktop app to the Start menu (Windows) or the app menu (Linux)."""
+    from . import shortcut
+
+    if remove:
+        removed = shortcut.remove()
+        out.print(f"Removed it from the {shortcut.menu_name()}." if removed else "There was no entry to remove.")
+        return
+    try:
+        where = shortcut.install()
+    except OSError as e:
+        err.print(f"[bold red]Could not add it to the {shortcut.menu_name()}: {e}")
+        raise typer.Exit(1) from e
+    out.print(f"Added {shortcut.TITLE} to the {shortcut.menu_name()}: {where}", soft_wrap=True)

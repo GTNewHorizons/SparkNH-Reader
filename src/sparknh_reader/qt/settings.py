@@ -30,6 +30,7 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QLineEdit,
+    QMessageBox,
     QPushButton,
     QSpinBox,
     QVBoxLayout,
@@ -37,6 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import keys as spark_keys
+from .. import shortcut
 from . import theme as themes
 
 # The keys the desktop window uses; the rest are NH Workbench's terminal UI's.
@@ -175,6 +177,12 @@ class SettingsDialog(QDialog):
         row.addWidget(settings_folder)
         row.addWidget(cache_folder)
         row.addStretch(1)
+        self.shortcut_button: QPushButton | None = None
+        if shortcut.supported():
+            self.shortcut_button = QPushButton()
+            self.shortcut_button.clicked.connect(self._toggle_shortcut)
+            self._show_shortcut()
+            row.addWidget(self.shortcut_button)
 
         updates = QGroupBox("Updates")
         row = QHBoxLayout(updates)
@@ -197,6 +205,22 @@ class SettingsDialog(QDialog):
         layout = QVBoxLayout(self)
         for widget in (look, keys, updates, folders, about, self.buttons):
             layout.addWidget(widget)
+
+    def _show_shortcut(self) -> None:
+        there = shortcut.exists()
+        self.shortcut_button.setText(f"{'Remove from' if there else 'Add to'} the {shortcut.menu_name()}")
+        self.shortcut_button.setToolTip(str(shortcut.path()))
+
+    def _toggle_shortcut(self) -> None:
+        """Add or remove the menu entry at once: it isn't a setting that Save or Cancel applies to."""
+        if shortcut.exists():
+            shortcut.remove()
+        else:
+            try:
+                shortcut.install()
+            except OSError as e:
+                QMessageBox.warning(self, self.windowTitle(), f"Could not add it to the {shortcut.menu_name()}: {e}")
+        self._show_shortcut()
 
     def _letters(self) -> dict[str, str]:
         """Each desktop action's letter as typed, its default when left empty."""

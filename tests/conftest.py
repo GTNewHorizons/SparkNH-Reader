@@ -18,3 +18,14 @@ def own_cache_and_no_update_check(monkeypatch: pytest.MonkeyPatch, tmp_path_fact
     cache = tmp_path_factory.mktemp("cache")
     monkeypatch.setattr(sparknh_reader, "_cache_dir", lambda: cache)
     monkeypatch.setattr(update, "latest_release", lambda: None)
+
+
+@pytest.fixture(autouse=True)
+def own_menu_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
+    """Menu entries go to a temporary folder, never the real Start menu or app menu."""
+    from sparknh_reader import shortcut
+
+    menu, data = tmp_path_factory.mktemp("menu"), tmp_path_factory.mktemp("data")
+    real_path = shortcut.path
+    monkeypatch.setattr(shortcut, "path", lambda base=None: real_path(base or menu))
+    monkeypatch.setattr(shortcut, "_data_dir", lambda: data)
