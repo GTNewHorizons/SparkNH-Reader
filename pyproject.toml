@@ -17,6 +17,9 @@ Repository = "https://github.com/GTNewHorizons/SparkNH-Reader"
 [project.scripts]
 sparknh-reader = "sparknh_reader.cli:app"
 
+[project.gui-scripts]
+sparknh-reader-desktop = "sparknh_reader.qt.app:main"  # needs the desktop extra
+
 [project.optional-dependencies]
 desktop = [
     "pyside6-essentials>=6.12.0",

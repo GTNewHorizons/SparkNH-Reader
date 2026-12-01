@@ -5,12 +5,23 @@ Reads [spark](https://spark.lucko.me) profiles of GT New Horizons servers and cl
 understands the extra data [SparkNH](https://github.com/GTNewHorizons/sparkNH) records, which the spark web viewer
 doesn't show.
 
-NH Workbench bundles it as its spark tool. This repo is the reader on its own: the reports on the command line, and
-a desktop UI to come.
+NH Workbench bundles it as its spark tool. This repo is the reader on its own: a desktop UI, and the reports on the
+command line.
 
 ## Use it
 
 It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv` on Windows), which also fetches Python.
+
+The desktop UI (downloads Qt, about 150 MB, the first time):
+
+```
+uv tool install "sparknh-reader[desktop] @ git+https://github.com/GTNewHorizons/SparkNH-Reader"
+sparknh-reader-desktop
+```
+
+`sparknh-reader-desktop LINK_OR_FILE` opens that profile straight away. On Linux, Qt needs `libxcb-cursor0`.
+
+The command line only, no install:
 
 ```
 uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
@@ -19,6 +30,20 @@ uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader su
 The commands: `summary`, `tree`, `callers`, `compare`, and `install-skill` for coding agents. `--help` after any of
 them lists the options. More in [docs/Spark-Profiles.md](docs/Spark-Profiles.md).
 
+### Desktop settings
+
+Optional, in `config.toml` in the user's config folder (`%LOCALAPPDATA%\sparknh-reader` on Windows,
+`~/.config/sparknh-reader` on Linux, `~/Library/Application Support/sparknh-reader` on macOS):
+
+```toml
+theme = "nord"      # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"
+font_size = 12      # points
+[keys]
+spark_callers = "k" # an action id from src/sparknh_reader/keys.py -> its letter
+```
+
+Downloaded profiles are kept in the cache folder next to it, and the app lists them.
+
 ## Development
 
 ```
@@ -26,6 +51,8 @@ uv sync --extra desktop
 uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
+
+PyCharm run configurations are in `.run/`: Desktop UI, Summary (asks for a link or file) and Tests.
 
 `scripts/gen_mod_packages.py` regenerates the package → mod table from a pack's jars.
 
