@@ -35,7 +35,7 @@ def test_launcher_without_a_checkout(tmp_path, monkeypatch):
     assert checkout is None and not (folder / "checkout.txt").exists()
 
     res = launcher(folder, "--which", path="")  # nothing on PATH: the published version
-    assert res.stdout.split()[:4] == ["uvx", "--quiet", "--from", skill_published(folder)]
+    assert res.stdout.split() == ["uvx", "--quiet", skill_published(folder)]  # from PyPI
     assert "no local checkout set" in res.stderr
 
     bad = launcher(folder, "--set-checkout", str(tmp_path))

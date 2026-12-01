@@ -14,7 +14,7 @@ import sys
 from pathlib import Path
 
 SAVED = Path(__file__).resolve().parent / "checkout.txt"
-PUBLISHED = "git+https://github.com/GTNewHorizons/SparkNH-Reader"  # TODO: the release wheel's URL from v1.0.0 on
+PUBLISHED = "sparknh-reader@latest"  # from PyPI; @latest: uvx looks for a newer release instead of reusing its copy
 # Project name in pyproject.toml -> the command that runs the reports; the others are apps that bundle the reader.
 COMMANDS = {
     "sparknh-reader": ["sparknh-reader"],
@@ -46,7 +46,7 @@ def command() -> list[str]:
         " (use a checkout with --set-checkout PATH)",
         file=sys.stderr,
     )
-    return ["uvx", "--quiet", "--from", PUBLISHED, "sparknh-reader"]
+    return ["uvx", "--quiet", PUBLISHED]
 
 
 def main() -> int:

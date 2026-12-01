@@ -1,7 +1,7 @@
 """Updates for the reader when it runs on its own (an app that bundles it updates it with itself).
 
-The newest release comes from PyPI once the package is published there, else from the GitHub releases. A check runs
-at most once a day unless asked for, and remembers a version the user chose to skip.
+The newest release comes from PyPI, else from the GitHub releases (for copies of releases from before PyPI). A
+check runs at most once a day unless asked for, and remembers a version the user chose to skip.
 
 Applying an update only works for a `uv tool install`: uv writes `uv-receipt.toml` into the tool's environment,
 which says where the reader came from (PyPI, a wheel URL, a checkout) and with which extras, so it can be installed

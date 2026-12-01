@@ -16,17 +16,20 @@ which also fetches Python.
 The desktop app (downloads Qt, about 150 MB, the first time):
 
 ```
-uv tool install "sparknh-reader[desktop] @ git+https://github.com/GTNewHorizons/SparkNH-Reader"
+uv tool install "sparknh-reader[desktop]"
 sparknh-reader-desktop
 ```
 
 At its first start it offers to add itself to the Start menu (Windows) or the app menu (Linux).
 `sparknh-reader-desktop LINK_OR_FILE` opens that profile straight away. On Linux, Qt needs `libxcb-cursor0`.
 
+Without uv, `pipx install "sparknh-reader[desktop]"` works too, with Python 3.12 or newer (the app's updates then
+show the command to run instead of updating themselves).
+
 The command line only, nothing to install:
 
 ```
-uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
+uvx sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
 ```
 
 ## Commands
@@ -57,8 +60,7 @@ check_updates = false # don't look for a newer version at start
 spark_callers = "k"   # an action id from src/sparknh_reader/keys.py -> its letter
 ```
 
-At start, at most once a day, the app looks for a newer version (on PyPI once it's published there, else in the
-GitHub releases) and offers it in a bar: What's new, Update, or Skip this version.
+At start, at most once a day, the app looks for a newer version (on PyPI, else in the GitHub releases) and offers it in a bar: What's new, Update, or Skip this version.
 
 - **Update** works for a `uv tool install`: the app closes, installs the new version the same way, and starts
   again. If that fails, the next start shows uv's log.
@@ -88,8 +90,9 @@ prerelease. The tag must be a [PEP 440](https://peps.python.org/pep-0440/) versi
 - **Release notes:** from `.changelogs/<tag>.md` when it exists, else GitHub generates them.
 - **`pyproject.toml`:** its version only matters for builds between releases.
 
-Publishing to PyPI is ready but switched off until the repo variable `PUBLISH_PYPI` is `true`. That needs PyPI's
-trusted publishing set up first, for this repo, `release-tags.yml` and a `pypi` environment.
+Each release is also published to [PyPI](https://pypi.org/project/sparknh-reader/), through trusted publishing (no
+token stored): its `publish-pypi` job waits for a reviewer to approve the `pypi` environment. The repo variable
+`PUBLISH_PYPI` switches that job on.
 
 ## License
 
