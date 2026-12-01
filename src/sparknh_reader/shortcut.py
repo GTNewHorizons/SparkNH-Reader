@@ -130,10 +130,21 @@ def windowless(prefix: Path | None = None) -> tuple[list[str], dict[str, str]] |
 
 
 def _icon(name: str) -> Path:
-    """The icon file, copied out of the package to the data folder."""
-    target = _data_dir() / name
+    """The icon file, copied out of the package to the data folder, named after its contents (icon-1a2b3c4d.ico).
+
+    Windows caches icons by path: a new icon under the old name would keep showing the old one. Copies of an
+    earlier icon are removed."""
+    stem, _, suffix = name.rpartition(".")
+    target = _data_dir() / _icon_name(name)
     target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(resources.files(__package__).joinpath("icons", name).read_bytes())
+    if not target.is_file():
+        target.write_bytes(resources.files(__package__).joinpath("icons", name).read_bytes())
+    for old in target.parent.glob(f"{stem}*.{suffix}"):
+        if old != target:
+            try:
+                old.unlink()
+            except OSError:
+                pass
     return target
 
 
@@ -174,6 +185,7 @@ def _windows_shortcut(target: Path) -> None:
     script = _data_dir() / "launch.pyw"
     script.parent.mkdir(parents=True, exist_ok=True)
     script.write_text(_LAUNCH_PYW.format(env=sys.prefix, launcher=LAUNCHER), encoding="utf-8")
+    icon = _icon("icon.ico")
     # Values go through the environment: nothing to quote inside the PowerShell script
     _powershell(
         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SNR_LINK); "
@@ -184,11 +196,11 @@ def _windows_shortcut(target: Path) -> None:
             "SNR_LINK": str(target),
             "SNR_TARGET": python,
             "SNR_SCRIPT": str(script),
-            "SNR_ICON": str(_icon("icon.ico")),
+            "SNR_ICON": str(icon),
             "SNR_COMMENT": COMMENT,
         },
     )
-    (_data_dir() / "shortcut.json").write_text(json.dumps({"python": python}), encoding="utf-8")
+    (_data_dir() / "shortcut.json").write_text(json.dumps({"python": python, "icon": str(icon)}), encoding="utf-8")
 
 
 def install(base: Path | None = None, exe: Path | None = None) -> Path:
@@ -210,17 +222,30 @@ def install(base: Path | None = None, exe: Path | None = None) -> Path:
     return target
 
 
+def _icon_name(name: str) -> str:
+    """What _icon() names the copy of the package's current icon."""
+    import hashlib
+
+    data = resources.files(__package__).joinpath("icons", name).read_bytes()
+    stem, _, suffix = name.rpartition(".")
+    return f"{stem}-{hashlib.sha1(data).hexdigest()[:8]}.{suffix}"
+
+
 def refresh(base: Path | None = None) -> bool:
-    """Windows: make the shortcut again when the Python it starts has changed (an update moved the environment to
-    another one); True when it did. The desktop app runs this at start."""
+    """Windows: make the shortcut again when the Python it starts or the icon has changed (an update moved the
+    environment to another Python, or brought a new icon); True when it did. The desktop app runs this at start."""
     if sys.platform != "win32" or not exists(base):
         return False
     started = windowless()
     try:
-        recorded = json.loads((_data_dir() / "shortcut.json").read_text(encoding="utf-8")).get("python")
+        recorded = json.loads((_data_dir() / "shortcut.json").read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        recorded = None
-    if started is None or recorded == started[0][0]:
+        recorded = {}
+    if started is None:
+        return False
+    same_python = recorded.get("python") == started[0][0]
+    same_icon = Path(recorded.get("icon") or "").name == _icon_name("icon.ico")
+    if same_python and same_icon:
         return False
     install(base)
     return True

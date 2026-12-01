@@ -86,7 +86,7 @@ def test_windows_start_menu_shortcut(tmp_path):
     script = Path(arguments.strip('"'))
     assert script.name == "launch.pyw" and repr(sys.prefix) in script.read_text(encoding="utf-8")
     compile(script.read_text(encoding="utf-8"), str(script), "exec")
-    assert icon.endswith("icon.ico,0") and Path(icon[:-2]).is_file()
+    assert Path(icon[:-2]).name == shortcut._icon_name("icon.ico") and Path(icon[:-2]).is_file()
     assert not shortcut.refresh()  # the same Python: nothing to redo
     assert shortcut.remove() and not shortcut.exists() and not shortcut.remove()
 
@@ -148,3 +148,26 @@ def test_settings_button_adds_and_removes_it(qt, tmp_path, monkeypatch):
     assert shortcut.exists() and dialog.shortcut_button.text().startswith("Remove from the")
     dialog.shortcut_button.click()
     assert not shortcut.exists() and dialog.shortcut_button.text().startswith("Add to the")
+
+
+def test_icon_copies_are_named_after_their_contents():
+    """Windows caches icons by path: a new icon must get a new path, and the old copy goes."""
+    old = shortcut._data_dir() / "icon-00000000.ico"
+    old.parent.mkdir(parents=True, exist_ok=True)
+    old.write_bytes(b"an earlier icon")
+    icon = shortcut._icon("icon.ico")
+    assert icon.name == shortcut._icon_name("icon.ico") and icon.name.startswith("icon-") and icon.suffix == ".ico"
+    assert len(icon.stem) == len("icon-") + 8 and not old.exists()
+    assert shortcut._icon("icon.ico") == icon  # the same contents, the same path
+
+
+@windows_only
+def test_refresh_makes_the_shortcut_again_for_a_new_icon(monkeypatch):
+    import json
+
+    shortcut.install()
+    assert not shortcut.refresh()
+    record = shortcut._data_dir() / "shortcut.json"
+    state = json.loads(record.read_text(encoding="utf-8"))
+    record.write_text(json.dumps(state | {"icon": "C:/old/icon-00000000.ico"}), encoding="utf-8")  # an older icon
+    assert shortcut.refresh() and not shortcut.refresh()
