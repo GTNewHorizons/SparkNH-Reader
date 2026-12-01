@@ -27,7 +27,27 @@ def isolated(tmp_path_factory):
     for name in ("CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR", "CODEX_HOME"):
         patch.delenv(name, raising=False)
     yield
+    _close_qt()
     patch.undo()
+
+
+def _close_qt() -> None:
+    """Delete the windows and dialogs tests left open while Qt still runs. Left for the interpreter's exit, they
+    are destroyed after the QApplication, which crashes the process after all tests passed (a segfault on Linux,
+    a stray exit code on Windows)."""
+    import sys
+
+    widgets = sys.modules.get("PySide6.QtWidgets")
+    app = widgets.QApplication.instance() if widgets else None
+    if app is None:
+        return
+    from PySide6.QtCore import QCoreApplication, QEvent
+
+    for widget in widgets.QApplication.topLevelWidgets():
+        widget.close()
+        widget.deleteLater()
+    QCoreApplication.sendPostedEvents(None, QEvent.Type.DeferredDelete)
+    app.processEvents()
 
 
 @pytest.fixture(autouse=True)

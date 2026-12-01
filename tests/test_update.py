@@ -116,7 +116,11 @@ def test_the_install_command_follows_how_it_was_installed():
 
 
 def test_the_helper_waits_runs_and_reports(tmp_path, monkeypatch):
+    import threading
+
     waited = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(1.5)"])
+    # Reaped as soon as it exits, as the app is by its parent: on macOS an unreaped child still looks alive
+    threading.Thread(target=waited.wait, daemon=True).start()
     marker = tmp_path / "ran.txt"
     command = [sys.executable, "-c", f"open({str(marker)!r}, 'w').write('ok'); print('installing')"]
     started = time.monotonic()

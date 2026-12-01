@@ -35,8 +35,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
+        # The newest Python on every OS (what uv tool install picks), and the oldest supported one once
         os: [ ubuntu-26.04, windows-latest, macos-latest ]
-        python: [ "3.12", "3.13" ]
+        python: [ "3.14" ]
+        include:
+          - os: ubuntu-26.04
+            python: "3.12"
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repo
