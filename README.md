@@ -58,6 +58,20 @@ PyCharm run configurations are in `.run/`: Desktop UI, Summary (asks for a link 
 
 `scripts/gen_mod_packages.py` regenerates the package → mod table from a pack's jars.
 
+## Releasing
+
+CI (`.github/workflows/build-and-test.yml`) lints and tests every push and pull request on Windows, Linux and
+macOS.
+
+To release, push a tag named as the version, as GTNH mods do: `1.0.0`, or `1.1.0-pre` / `1.1.0rc1` for a
+prerelease. The tag must be a [PEP 440](https://peps.python.org/pep-0440/) version, so `-snapshot` doesn't work.
+`release-tags.yml` then builds the wheel with that version and attaches it to a GitHub release. The release notes
+come from `.changelogs/<tag>.md` when it exists, else GitHub generates them. The version in `pyproject.toml` only
+matters for builds between releases.
+
+Publishing to PyPI is ready but switched off until the repo variable `PUBLISH_PYPI` is `true`. That needs PyPI's
+trusted publishing set up first, for this repo, `release-tags.yml` and a `pypi` environment.
+
 ## License
 
 LGPL-3.0-only.

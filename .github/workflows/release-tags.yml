@@ -1,0 +1,105 @@
+# Laid out like GTNH's shared Release tagged build (GTNewHorizons/GTNH-Actions-Workflows): push a tag named as the
+# version (1.0.0, 1.1.0rc1: a PEP 440 version, a leading v is dropped) and its build becomes a GitHub release.
+# The release notes come from .changelogs/<tag>.md when it exists, else GitHub generates them.
+#
+# PyPI: the publish-pypi job runs once the repo variable PUBLISH_PYPI is "true", after PyPI's trusted publishing is
+# set up for this repo, this file and the "pypi" environment. No token is stored.
+
+name: Release tagged build
+
+on:
+  push:
+    tags: [ '*' ]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    runs-on: ubuntu-26.04
+    env:
+      RELEASE_VERSION: ${{ github.ref_name }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v5
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Take the version from the tag
+        id: version
+        shell: bash
+        run: |
+          VERSION="${RELEASE_VERSION#v}"
+          uv version --frozen "$VERSION"  # refuses what is not a PEP 440 version
+          VERSION="$(uv version --short)"
+          echo "version=$VERSION" >> "$GITHUB_OUTPUT"
+          if [[ "$VERSION" =~ (a|b|rc|dev)[0-9]*$ ]]; then
+            echo "PRERELEASE_FLAG=--prerelease" >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the wheel and the source archive
+        run: uv build
+
+      - name: Keep the build for the PyPI job
+        uses: actions/upload-artifact@v7
+        with:
+          name: dist
+          path: dist/
+
+      - name: Delete old release if it already exists
+        run: |
+          if gh release view "$RELEASE_VERSION" > /dev/null; then
+            LATEST_TAG=$(gh api "repos/$GITHUB_REPOSITORY/releases/latest" --jq .tag_name) || exit 1
+            if [[ "$LATEST_TAG" != "$RELEASE_VERSION" ]]; then
+              echo "LATEST_FLAG=--latest=false" >> "$GITHUB_ENV"
+            fi
+            gh release delete --yes "$RELEASE_VERSION" || true
+          fi
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Release under current tag
+        shell: bash
+        run: |
+          CHANGELOG_OVERRIDE=".changelogs/${RELEASE_VERSION}.md"
+          if [[ -f "$CHANGELOG_OVERRIDE" ]]; then
+            echo "Using changelog override: $CHANGELOG_OVERRIDE"
+            CHANGELOG_FILE="$CHANGELOG_OVERRIDE"
+          else
+            echo "Generating changelog notes..."
+            CHANGELOG_FILE="$(mktemp --suffix=.md)"
+            gh api --method POST -H "Accept: application/vnd.github+json" \
+              "/repos/${GITHUB_REPOSITORY}/releases/generate-notes" \
+              -f tag_name="${RELEASE_VERSION}" \
+              --jq ".body" > "${CHANGELOG_FILE}"
+          fi
+          cat "${CHANGELOG_FILE}"
+          # shellcheck disable=SC2086 # the flags are empty or one word: unquoted so an empty one goes away
+          gh release create "${RELEASE_VERSION}" -F "${CHANGELOG_FILE}" ${PRERELEASE_FLAG} ${LATEST_FLAG} dist/*
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  publish-pypi:
+    needs: build
+    if: ${{ vars.PUBLISH_PYPI == 'true' }}
+    runs-on: ubuntu-26.04
+    environment: pypi
+    permissions:
+      id-token: write  # the trusted publishing handshake with PyPI
+    steps:
+      - name: Get the build
+        uses: actions/download-artifact@v8
+        with:
+          name: dist
+          path: dist/
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v7
+
+      - name: Publish to PyPI
+        run: uv publish --trusted-publishing always
