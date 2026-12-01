@@ -1,8 +1,10 @@
-"""The desktop UI's colours, taken from Textual's themes so it can look like the terminal UI.
+"""The desktop UI's colours, taken from Textual's themes so it can look like a Textual terminal UI.
 
-The theme setting is shared with the terminal UI: one picked in either applies to both. "system" keeps Qt's own
-colours (the terminal UI then shows its default).
+"system" keeps Qt's own colours. A host adds its own themes, colours and style sheet with register_theme(),
+extend_colors() and apply(extra_sheet=).
 """
+
+from collections.abc import Callable
 
 from PySide6.QtGui import QColor, QFontMetrics, QPalette
 from PySide6.QtWidgets import QApplication
@@ -20,17 +22,44 @@ THEMES = (
 WARNING = "#c62828"  # warnings with the system colours
 FONT_SIZE = 11  # points, when the config sets none: Qt's own default (9 on Windows) reads small
 
+Colors = dict[str, Color]
+_registered: dict[str, Callable[[], Colors]] = {}
+_extensions: list[Callable[[str, Colors], Colors]] = []
+
+
+def register_theme(name: str, label: str, colors_fn: Callable[[], Colors]) -> None:
+    """A theme of the host's own, offered before the system colours. colors_fn gives the keys colors() does."""
+    _registered[name] = colors_fn
+    system = THEMES.pop(SYSTEM)
+    THEMES[name] = label
+    THEMES[SYSTEM] = system
+
+
+def extend_colors(fn: Callable[[str, Colors], Colors]) -> None:
+    """fn(theme name, colours) -> colours, run on every theme's colours: adds or overrides keys."""
+    _extensions.append(fn)
+
 
 def theme_name(configured: str) -> str:
     """The theme to show: the configured one when it is known, else the default."""
     return configured if configured in THEMES else DEFAULT
 
 
-def colors(name: str) -> dict[str, Color] | None:
-    """A Textual theme's colours, flattened to opaque ones; None for the system colours."""
-    theme = BUILTIN_THEMES.get(name)
-    if theme is None:
+def colors(name: str) -> Colors | None:
+    """A theme's colours, flattened to opaque ones; None for the system colours."""
+    if name in _registered:
+        c = _registered[name]()
+    elif name in BUILTIN_THEMES:
+        c = _textual_colors(name)
+    else:
         return None
+    for fn in _extensions:
+        c = fn(name, c)
+    return c
+
+
+def _textual_colors(name: str) -> Colors:
+    theme = BUILTIN_THEMES[name]
     made = theme.to_color_system().generate()
     background = Color.parse(made["background"])
     keys = ("surface", "panel", "primary", "secondary", "accent", "success", "warning", "error", "foreground")
@@ -44,7 +73,7 @@ def colors(name: str) -> dict[str, Color] | None:
     return c
 
 
-def palette(c: dict[str, Color]) -> QPalette:
+def palette(c: Colors) -> QPalette:
     def q(key: str) -> QColor:
         return QColor(c[key].hex6)
 
@@ -83,7 +112,7 @@ def palette(c: dict[str, Color]) -> QPalette:
     return pal
 
 
-def style_sheet(c: dict[str, Color]) -> str:
+def style_sheet(c: Colors) -> str:
     """What a palette cannot say: tabs underlined like Textual's, headers and bars on the panel colour."""
     v = {key: color.hex6 for key, color in c.items()}
     return f"""
@@ -101,7 +130,6 @@ QSplitter::handle {{ background: {v["panel"]}; }}
 QProgressBar {{ background: {v["surface"]}; border: none; text-align: center; color: {v["foreground"]}; }}
 QProgressBar::chunk {{ background: {v["primary"]}; }}
 QToolTip {{ background: {v["panel"]}; color: {v["foreground"]}; border: 1px solid {v["primary"]}; }}
-QListWidget#history {{ border: 1px solid {v["primary"]}; padding: 4px; }}
 """
 
 
@@ -109,22 +137,21 @@ def font_sheet(points: float) -> str:
     """The text size, in the style sheet: Windows gives item views and headers fonts of their own otherwise."""
     return f"""
 QWidget {{ font-size: {points:g}pt; }}
-QToolButton#cog {{ font-size: {points * 1.6:.1f}pt; }}
 QLabel#title {{ font-size: {points * 1.15:.1f}pt; font-weight: 600; }}
 QTabBar::tab:disabled {{ background: transparent; border: none; padding: 4px 2px; }}  /* the group dividers */
-QToolButton#history-button::menu-indicator {{ image: none; width: 0; }}
 """
 
 
-def apply(app: QApplication, name: str, size: int = 0) -> None:
-    """Colours of the theme `name` and text of `size` points (0: the default) for the whole app."""
+def apply(app: QApplication, name: str, size: int = 0, extra_sheet: str = "") -> None:
+    """Colours of the theme `name` and text of `size` points (0: the default) for the whole app, with the host's
+    own style sheet after the theme's."""
     points = size or FONT_SIZE
     font = app.font()
     font.setPointSizeF(points)
     app.setFont(font)
     c = colors(name)
     app.setPalette(palette(c) if c else app.style().standardPalette())
-    app.setStyleSheet(font_sheet(points) + (style_sheet(c) if c else ""))
+    app.setStyleSheet(font_sheet(points) + (style_sheet(c) if c else "") + extra_sheet)
 
 
 def row_height(size: int) -> int:

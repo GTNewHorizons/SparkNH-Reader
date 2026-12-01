@@ -1,7 +1,8 @@
-"""The spark tool of the desktop UI's Tools tab: a spark profile as an overview, browsable tables and call trees,
-and the text report you copy for an LLM.
+"""The desktop spark window: a spark profile as an overview, browsable tables and call trees, and the text report
+you copy for an LLM.
 
-The text report is the counterpart of tui_spark.SparkScreen, on the same spark module and report line parsing.
+The text report is the counterpart of NH Workbench's terminal UI screen, on the same spark module and report line
+parsing.
 """
 
 import asyncio
@@ -10,7 +11,6 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from PySide6.QtCore import QEvent, QSortFilterProxyModel, Qt, QTimer
 from PySide6.QtGui import QFontDatabase, QStandardItem, QStandardItemModel, QTextCursor
@@ -35,9 +35,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import keys as keytable
-from . import spark
-from .gui_spark_widgets import (
+from .. import spark
+from ..spark import method_on_line, saved_profiles, when_text, window_on_line
+from . import theme as themes
+from .host import Host
+from .widgets import (
     BAD,
     BAR_ROLE,
     HEAT_ROLE,
@@ -60,14 +62,10 @@ from .gui_spark_widgets import (
     expand_hot,
     ink,
 )
-from .spark import method_on_line, saved_profiles, when_text, window_on_line
-
-if TYPE_CHECKING:
-    from .gui import MainWindow
 
 SAVED_COLUMNS = ["Profile", "Kind", "Recorded", "Downloaded", ""]
 DELETE_COLUMN = 4  # the cross that deletes a saved file
-# {calls}, {callers}, {summary} and {copy} are the keys set in Settings > Keys.
+# {calls}, {callers}, {summary} and {copy} are the host's keys for them (keys.ACTIONS).
 HINTS = {
     "overview": "Click a minute in the chart to show only that minute in every tab   {copy}: copy the report for an"
     " LLM",
@@ -284,11 +282,11 @@ def _ms(value: float) -> str:
 class SparkWindow(QWidget):
     """Load a profile, read its overview, browse where the time goes, and copy the text report for an LLM."""
 
-    def __init__(self, owner: "MainWindow") -> None:
+    def __init__(self, host: Host) -> None:
         super().__init__(None, Qt.WindowType.Window)
-        self.owner = owner  # its asyncio loop runs the downloads and reports
-        self.setWindowTitle("spark profiles - NH Workbench")
-        self.setWindowIcon(owner.windowIcon())
+        self.host = host  # its asyncio loop runs the downloads and reports
+        self.setWindowTitle(f"spark profiles{host.title_suffix}")
+        self.setWindowIcon(host.icon())
         self.resize(1280, 900)
         self.profile: spark.Profile | None = None
         self.heap: spark.Heap | None = None  # a heap summary instead of a profile
@@ -379,7 +377,7 @@ class SparkWindow(QWidget):
         self._show_keys()
 
     def ink(self) -> Ink:
-        return ink(self, self.owner.theme_name)
+        return ink(self, self.host.theme_name)
 
     # --- building the tabs
 
@@ -568,14 +566,14 @@ class SparkWindow(QWidget):
     # --- running the spark module off the Qt thread
 
     def _call(self, fn: Callable[[], object], then: Callable, failed: Callable[[], None] | None = None) -> None:
-        future = self.owner.loop.submit(asyncio.to_thread(fn))
+        future = self.host.submit(asyncio.to_thread(fn))
 
         def done(f) -> None:
             if f.cancelled():
                 return
             error = f.exception()
             if error is None:
-                self.owner.post(lambda: then(f.result()))
+                self.host.post(lambda: then(f.result()))
                 return
 
             def report() -> None:
@@ -583,13 +581,16 @@ class SparkWindow(QWidget):
                 if failed:
                     failed()
 
-            self.owner.post(report)
+            self.host.post(report)
 
         future.add_done_callback(done)
 
+    def _warning_color(self) -> str:
+        return themes.warning_color(self.host.theme_name)
+
     def _say(self, text: str, warning: bool = False) -> None:
         self.status.setText(text)
-        self.status.setStyleSheet(f"color: {self.owner.warning_color()};" if warning else "")
+        self.status.setStyleSheet(f"color: {self._warning_color()};" if warning else "")
 
     # --- loading
 
@@ -682,8 +683,8 @@ class SparkWindow(QWidget):
         super().showEvent(event)
 
     def letters(self) -> dict[str, str]:
-        """The keys set in Settings > Keys, read each time: a change there applies at once."""
-        return keytable.letters(self.owner.cfg)
+        """The host's keys, read each time: a change there applies at once."""
+        return self.host.key_letters()
 
     def _show_keys(self) -> None:
         """The hint and the buttons that name a key, with the current keys."""
@@ -1177,7 +1178,7 @@ class SparkWindow(QWidget):
         )
         if spark.heap_restarted(ha, hb):
             self.heap_summary.setText(summary + spark.RESTARTED.format(up=spark.span_text(hb.uptime_ms)))
-            self.heap_summary.setStyleSheet(f"color: {self.owner.warning_color()};")
+            self.heap_summary.setStyleSheet(f"color: {self._warning_color()};")
         else:
             self.heap_summary.setText(summary + "What keeps growing is what leaks; one change alone can be noise.")
             self.heap_summary.setStyleSheet("")

@@ -3,8 +3,8 @@ import struct
 import pytest
 from typer.testing import CliRunner
 
-from nh_workbench import spark
 from nh_workbench.cli import app
+from nh_workbench.sparkreader import spark
 
 # --- a tiny protobuf writer for synthetic profiles ---
 

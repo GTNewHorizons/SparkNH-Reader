@@ -19,8 +19,7 @@ from functools import cache
 from importlib import resources
 from pathlib import Path
 
-from . import APP_NAME
-from .config import cache_dir
+from . import app_name, cache_dir
 
 DATA_URL = "https://spark-usercontent.lucko.me/{code}"
 # Readable names for the func_ methods of Minecraft 1.7.10 (what GTNH development uses too).
@@ -726,7 +725,7 @@ def _mcp_methods(url: str) -> dict[str, str]:
     """The methods.csv of one MCP mappings zip, downloaded into the cache folder once."""
     path = cache_dir() / "mcp" / url.rpartition("/")[2]
     if not path.is_file():
-        req = urllib.request.Request(url, headers={"User-Agent": APP_NAME})
+        req = urllib.request.Request(url, headers={"User-Agent": app_name()})
         try:
             with urllib.request.urlopen(req, timeout=60) as resp:
                 data = resp.read()
@@ -759,7 +758,7 @@ def readable(p: Profile) -> Profile:
 
 
 def _download(code: str) -> bytes:
-    req = urllib.request.Request(DATA_URL.format(code=code), headers={"User-Agent": APP_NAME})
+    req = urllib.request.Request(DATA_URL.format(code=code), headers={"User-Agent": app_name()})
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             kind = resp.headers.get("Content-Type", "")

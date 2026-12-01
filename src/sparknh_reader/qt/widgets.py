@@ -30,7 +30,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from . import gui_theme, spark
+from .. import spark
+from . import theme as themes
 
 # Categorical colours in a fixed order, light and dark steps (colour-blind safe as neighbours).
 SERIES = (
@@ -111,7 +112,7 @@ def ink(widget: QWidget, theme: str) -> Ink:
 
 
 def _make_ink(pal: QPalette, theme: str) -> Ink:
-    c = gui_theme.colors(theme)
+    c = themes.colors(theme)
     role = QPalette.ColorRole
 
     def themed(key: str, fallback: str) -> QColor:
@@ -126,7 +127,7 @@ def _make_ink(pal: QPalette, theme: str) -> Ink:
         primary=pal.color(role.Highlight),
         good=themed("success", "#2e7d32"),
         warn=themed("warning", "#e65100"),
-        bad=themed("error", gui_theme.WARNING),
+        bad=themed("error", themes.WARNING),
         dark=surface.lightness() < 128,
     )
 

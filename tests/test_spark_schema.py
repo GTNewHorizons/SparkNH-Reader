@@ -12,7 +12,7 @@ from pathlib import Path
 
 from test_spark import START, gtnh_profile, health_bytes, heap_bytes, metrics_bytes, profile_bytes, str_map
 
-from nh_workbench import spark
+from nh_workbench.sparkreader import spark
 
 PROTO = Path(__file__).parent / "data" / "spark_proto"
 FIRST_EXTENSION = 1000

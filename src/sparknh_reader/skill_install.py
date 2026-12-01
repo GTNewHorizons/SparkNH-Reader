@@ -9,7 +9,7 @@ import os
 from importlib import resources
 from pathlib import Path
 
-from . import APP_NAME
+from . import app_name
 
 SKILL = "spark-profile"
 FILES = ("SKILL.md", "spark.py")
@@ -47,7 +47,7 @@ def _install_command(agent: str) -> Path | None:
         if path.is_file() and SKILL not in path.read_text(encoding="utf-8", errors="replace"):
             return None
         folder.mkdir(parents=True, exist_ok=True)
-        text = resources.files(__package__).joinpath("agent_skill", "command.md").read_text(encoding="utf-8")
+        text = resources.files(__package__).joinpath("skill", "command.md").read_text(encoding="utf-8")
         path.write_text(text, encoding="utf-8", newline="\n")
     except OSError:
         return None
@@ -80,17 +80,17 @@ def installed(agent: str) -> bool:
 
 def own_checkout() -> Path | None:
     """The checkout this copy of the tool runs from, when it is one (not an installed wheel)."""
-    root = Path(__file__).resolve().parents[2]
+    root = next((p for p in Path(__file__).resolve().parents if (p / "pyproject.toml").is_file()), None)
     try:
-        text = (root / "pyproject.toml").read_text(encoding="utf-8")
+        text = (root / "pyproject.toml").read_text(encoding="utf-8") if root else ""
     except OSError:
         return None
-    return root if f'name = "{APP_NAME}"' in text else None
+    return root if f'name = "{app_name()}"' in text else None
 
 
 def _copy_files(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    source = resources.files(__package__).joinpath("agent_skill")
+    source = resources.files(__package__).joinpath("skill")
     for name in FILES:
         (folder / name).write_text(source.joinpath(name).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
 

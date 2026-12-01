@@ -5,8 +5,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from nh_workbench import skill
 from nh_workbench.cli import app
+from nh_workbench.sparkreader import skill_install as skill
 
 REPO = Path(__file__).resolve().parents[1]
 
