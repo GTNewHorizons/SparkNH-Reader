@@ -691,6 +691,15 @@ class SparkWindow(QWidget):
         self._show_keys()
         super().showEvent(event)
 
+    def show_banner(self, banner: QWidget | None) -> None:
+        """Put a host's bar above everything (an update offer), replacing the one shown; None removes it."""
+        old = getattr(self, "banner", None)
+        if old is not None:
+            old.deleteLater()
+        self.banner = banner
+        if banner is not None:
+            self.layout().insertWidget(0, banner)
+
     def restyle(self) -> None:
         """Show everything again in the host's current theme and text size, after the host changed them."""
         for table in self.findChildren(Table):

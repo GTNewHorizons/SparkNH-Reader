@@ -4,6 +4,7 @@ The file is in the user's config folder, all of it optional:
 
     theme = "nord"        # a Textual theme name, or "system" for Qt's own colours
     font_size = 12        # points; 0 or left out: the default
+    check_updates = false # don't look for a newer version at start (it does, at most once a day)
     [keys]
     spark_calls = "t"     # an action id from sparknh_reader.keys -> its letter
 
@@ -12,6 +13,7 @@ Saving from the dialog writes the file anew: comments in it are not kept.
 
 import json
 import tomllib
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from importlib import metadata
 from pathlib import Path
@@ -19,6 +21,7 @@ from pathlib import Path
 from PySide6.QtCore import Qt, QUrl
 from PySide6.QtGui import QDesktopServices
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -46,6 +49,7 @@ class Settings:
     theme: str = themes.DEFAULT
     font_size: int = 0  # 0: the theme module's default
     keys: dict[str, str] = field(default_factory=dict)
+    check_updates: bool = True  # at start, at most once a day
 
 
 def load_settings(path: Path) -> tuple[Settings, list[str]]:
@@ -68,6 +72,11 @@ def load_settings(path: Path) -> tuple[Settings, list[str]]:
         settings.font_size = size
     else:
         problems.append(f"font_size: {size!r} is not a number of points")
+    check = data.get("check_updates", True)
+    if isinstance(check, bool):
+        settings.check_updates = check
+    else:
+        problems.append(f"check_updates: {check!r} is not true or false")
     keys = data.get("keys", {})
     known = {a.id for a in spark_keys.ACTIONS}
     for action, letter in keys.items() if isinstance(keys, dict) else ():
@@ -87,6 +96,8 @@ def save_settings(path: Path, settings: Settings) -> None:
     lines = [f"theme = {json.dumps(settings.theme)}"]  # a JSON string is a valid TOML basic string
     if settings.font_size:
         lines.append(f"font_size = {settings.font_size}")
+    if not settings.check_updates:
+        lines.append("check_updates = false")
     if settings.keys:
         lines += ["", "[keys]", *(f"{action} = {json.dumps(k)}" for action, k in sorted(settings.keys.items()))]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -106,9 +117,18 @@ def open_folder(path: Path) -> None:
 
 
 class SettingsDialog(QDialog):
-    """Theme, text size and keys, plus the folders the app keeps its files in. `chosen()` once accepted."""
+    """Theme, text size, keys and updates, plus the folders the app keeps its files in. `chosen()` once accepted.
 
-    def __init__(self, settings: Settings, config_file: Path, cache: Path, parent: QWidget | None = None) -> None:
+    `check_now`, when given, is what the "Check now" button runs (the host's update check)."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        config_file: Path,
+        cache: Path,
+        parent: QWidget | None = None,
+        check_now: Callable[[], None] | None = None,
+    ) -> None:
         super().__init__(parent)
         self.setWindowTitle("Settings - SparkNH Reader")
         self.settings = settings
@@ -156,6 +176,17 @@ class SettingsDialog(QDialog):
         row.addWidget(cache_folder)
         row.addStretch(1)
 
+        updates = QGroupBox("Updates")
+        row = QHBoxLayout(updates)
+        self.check_updates = QCheckBox("Look for a newer version at start (once a day at most)")
+        self.check_updates.setChecked(settings.check_updates)
+        row.addWidget(self.check_updates, 1)
+        self.check_now: QPushButton | None = None
+        if check_now is not None:
+            self.check_now = QPushButton("Check now")
+            self.check_now.clicked.connect(check_now)
+            row.addWidget(self.check_now)
+
         about = QLabel(f'SparkNH Reader {version()} · <a href="{REPO}">{REPO.removeprefix("https://")}</a>')
         about.setOpenExternalLinks(True)
         about.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -164,7 +195,7 @@ class SettingsDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        for widget in (look, keys, folders, about, self.buttons):
+        for widget in (look, keys, updates, folders, about, self.buttons):
             layout.addWidget(widget)
 
     def _letters(self) -> dict[str, str]:
@@ -187,4 +218,10 @@ class SettingsDialog(QDialog):
         keys = {k: v for k, v in self.settings.keys.items() if k not in self.letters}  # the terminal UI's
         defaults = {a.id: a.letter for a in DESKTOP_KEYS}
         keys |= {action: letter for action, letter in self._letters().items() if letter != defaults[action]}
-        return replace(self.settings, theme=self.theme.currentData(), font_size=self.font_size.value(), keys=keys)
+        return replace(
+            self.settings,
+            theme=self.theme.currentData(),
+            font_size=self.font_size.value(),
+            keys=keys,
+            check_updates=self.check_updates.isChecked(),
+        )

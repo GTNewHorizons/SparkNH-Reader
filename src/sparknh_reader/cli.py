@@ -149,3 +149,31 @@ def install_skill(
     else:
         out.print("It runs the published version until a checkout is set (the agent asks on first use).")
     out.print("New sessions pick it up.")
+
+
+@app.command("update")
+def update_command(
+    check: Annotated[bool, typer.Option("--check", help="Only say whether a newer version is out.")] = False,
+) -> None:
+    """Install the newest version, the way this copy was installed (uv tool install); it runs once this exits."""
+    import os
+
+    from . import update
+
+    release, reached = update.check_now()
+    if not reached:
+        err.print("[bold red]Could not reach PyPI or GitHub to look for a newer version.")
+        raise typer.Exit(1)
+    if release is None:
+        out.print(f"sparknh-reader {update.current_version()} is the newest version.")
+        return
+    out.print(f"sparknh-reader {release.version} is out (this is {update.current_version()}): {release.notes_url}")
+    if check:
+        return
+    install, uv = update.install_info(), update.find_uv()
+    command = update.install_command(install, release, uv) if install and uv else None
+    if command is None:
+        out.print(update.manual_steps(release, install), soft_wrap=True)
+        raise typer.Exit(1)
+    log = update.start_helper(command, None, os.getpid())
+    out.print(f"Updating once this command exits; the log goes to {log}", soft_wrap=True)

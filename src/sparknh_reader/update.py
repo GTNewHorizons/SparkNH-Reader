@@ -1,0 +1,270 @@
+"""Updates for the reader when it runs on its own (NH Workbench updates it with itself).
+
+The newest release comes from PyPI once the package is published there, else from the GitHub releases. A check runs
+at most once a day unless asked for, and remembers a version the user chose to skip.
+
+Applying an update only works for a `uv tool install`: uv writes `uv-receipt.toml` into the tool's environment,
+which says where the reader came from (PyPI, a wheel URL, a checkout) and with which extras, so it can be installed
+the same way at the newer version. The running app holds its environment's files on Windows, so the install runs in
+a detached helper (update_helper.py, copied out of the environment first) that waits for the app to exit.
+"""
+
+import json
+import re
+import shutil
+import subprocess
+import sys
+import time
+import tomllib
+import urllib.error
+import urllib.request
+from dataclasses import asdict, dataclass
+from importlib import metadata, resources
+from pathlib import Path
+
+from . import app_name, cache_dir
+
+NAME = "sparknh-reader"
+REPO = "https://github.com/GTNewHorizons/SparkNH-Reader"
+GITHUB_LATEST = "https://api.github.com/repos/GTNewHorizons/SparkNH-Reader/releases/latest"
+PYPI_JSON = f"https://pypi.org/pypi/{NAME}/json"
+CHECK_EVERY = 24 * 3600  # seconds
+_WHEEL = re.compile(r"^sparknh_reader-([^-]+)-py3-none-any\.whl$")
+_VERSION = re.compile(r"^v?(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\.post(\d+))?(?:\.dev(\d+))?$")
+_PRE = {"a": 0, "b": 1, "rc": 2}
+
+
+@dataclass(frozen=True)
+class Release:
+    version: str
+    notes_url: str
+    wheel_url: str  # "" when the release has no wheel
+    on_pypi: bool
+
+
+@dataclass(frozen=True)
+class Install:
+    """How this copy was installed, from its uv tool receipt."""
+
+    source: str  # "pypi", "url" (a wheel URL, a file or git) or "checkout" (a folder, maybe editable)
+    extras: tuple[str, ...]
+    desktop_exe: Path | None  # what starts the desktop app again after the update
+
+
+def current_version() -> str:
+    try:
+        return metadata.version(NAME)
+    except metadata.PackageNotFoundError:
+        return "0"
+
+
+def version_key(version: str) -> tuple | None:
+    """A sort key for the PEP 440 versions this project uses (1.2.0, 1.2.0rc1, 1.2.0.post1, 1.2.0.dev3)."""
+    m = _VERSION.match(version.strip().lower())
+    if not m:
+        return None
+    release, pre, pre_n, post, dev = m.groups()
+    numbers = tuple(int(n) for n in release.split("."))
+    numbers += (0,) * (6 - len(numbers))
+    pre_rank = _PRE[pre] if pre else (-1 if dev and not post else 3)  # 1.0.dev1 comes before 1.0a1
+    return (
+        numbers,
+        pre_rank,
+        int(pre_n or 0),
+        int(post) if post else -1,
+        (0, int(dev)) if dev else (1, 0),
+    )
+
+
+def is_newer(version: str, than: str) -> bool:
+    a, b = version_key(version), version_key(than)
+    return a is not None and b is not None and a > b
+
+
+def _get_json(url: str) -> dict:
+    request = urllib.request.Request(url, headers={"User-Agent": app_name(), "Accept": "application/json"})
+    with urllib.request.urlopen(request, timeout=10) as response:
+        return json.load(response)
+
+
+def _from_pypi() -> Release:
+    data = _get_json(PYPI_JSON)
+    version = data["info"]["version"]
+    wheel = next((u["url"] for u in data.get("urls", []) if u.get("packagetype") == "bdist_wheel"), "")
+    return Release(version, f"{REPO}/releases", wheel, True)
+
+
+def _from_github() -> Release:
+    data = _get_json(GITHUB_LATEST)
+    version, wheel = data["tag_name"].removeprefix("v"), ""
+    for asset in data.get("assets", []):
+        if m := _WHEEL.match(asset.get("name", "")):
+            version, wheel = m[1], asset["browser_download_url"]  # the wheel's version is the normalised one
+    return Release(version, data.get("html_url") or f"{REPO}/releases", wheel, False)
+
+
+def latest_release() -> Release | None:
+    """The newest release, None when neither PyPI nor GitHub can be reached or has one."""
+    for fetch in (_from_pypi, _from_github):
+        try:
+            return fetch()
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
+            continue
+    return None
+
+
+# --- checking, at most once a day ----------------------------------------------------------------
+
+
+def _state_path() -> Path:
+    return cache_dir() / "update.json"
+
+
+def _load_state() -> dict:
+    try:
+        state = json.loads(_state_path().read_text(encoding="utf-8"))
+        return state if isinstance(state, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _save_state(state: dict) -> None:
+    try:
+        _state_path().parent.mkdir(parents=True, exist_ok=True)
+        _state_path().write_text(json.dumps(state), encoding="utf-8")
+    except OSError:
+        pass
+
+
+def _fetch(state: dict, now: float) -> Release | None:
+    release = latest_release()
+    if release is not None:
+        state.update(checked=now, latest=asdict(release))
+        _save_state(state)
+    return release
+
+
+def check(now: float | None = None) -> Release | None:
+    """A release newer than this copy that the user hasn't skipped, asking the network at most once a day."""
+    now = time.time() if now is None else now
+    state = _load_state()
+    last = state.get("checked")
+    if not isinstance(last, int | float) or not 0 <= now - last < CHECK_EVERY:  # never, a day ago, or the clock moved
+        release = _fetch(state, now)
+    else:
+        try:
+            release = Release(**state["latest"])
+        except (KeyError, TypeError):
+            release = None
+    if release is None or not is_newer(release.version, current_version()):
+        return None
+    return None if state.get("skipped") == release.version else release
+
+
+def check_now(now: float | None = None) -> tuple[Release | None, bool]:
+    """Ask the network now: (a newer release, skipped or not, or None; whether PyPI or GitHub answered)."""
+    release = _fetch(_load_state(), time.time() if now is None else now)
+    if release is None:
+        return None, False
+    return (release if is_newer(release.version, current_version()) else None), True
+
+
+def skip(release: Release) -> None:
+    """Don't offer this version again (a newer one is offered)."""
+    state = _load_state()
+    state["skipped"] = release.version
+    _save_state(state)
+
+
+# --- applying -------------------------------------------------------------------------------------
+
+
+def install_info(prefix: Path | None = None) -> Install | None:
+    """How this copy was installed, None when it isn't a uv tool install (a checkout's venv, pip, uvx...)."""
+    try:
+        receipt = tomllib.loads((Path(prefix or sys.prefix) / "uv-receipt.toml").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    tool = receipt.get("tool", {})
+    ours = next((r for r in tool.get("requirements", []) if r.get("name") == NAME), None)
+    if ours is None:
+        return None
+    if "directory" in ours or ours.get("editable"):
+        source = "checkout"
+    elif any(key in ours for key in ("url", "path", "git")):
+        source = "url"
+    else:
+        source = "pypi"
+    exe = next((e.get("install-path") for e in tool.get("entrypoints", []) if e.get("name") == f"{NAME}-desktop"), None)
+    return Install(source, tuple(ours.get("extras", ())), Path(exe) if exe else None)
+
+
+def _spec(extras: tuple[str, ...]) -> str:
+    return f"{NAME}[{','.join(extras)}]" if extras else NAME
+
+
+def install_command(install: Install, release: Release, uv: str = "uv") -> list[str] | None:
+    """The uv command that installs `release` the way this copy was installed, None when it can't be done here."""
+    if install.source == "pypi":
+        return [uv, "tool", "upgrade", NAME]
+    if install.source == "url":
+        if release.on_pypi:  # from a release URL to PyPI, once: plain upgrades from then on
+            return [uv, "tool", "install", "--force", _spec(install.extras)]
+        if release.wheel_url:
+            return [uv, "tool", "install", "--force", f"{_spec(install.extras)} @ {release.wheel_url}"]
+    return None
+
+
+def manual_steps(release: Release, install: Install | None) -> str:
+    """What to do by hand when this copy can't update itself."""
+    if install is not None and install.source == "checkout":
+        return "This copy runs from a checkout: pull it and run `uv tool install --force -e .` there again."
+    target = f"{_spec(('desktop',))} @ {release.wheel_url}" if release.wheel_url and not release.on_pypi else None
+    command = f'uv tool install --force "{target or _spec(("desktop",))}"'
+    return f"Install it with uv (https://docs.astral.sh/uv/):\n\n{command}\n\nthen start sparknh-reader-desktop."
+
+
+def find_uv() -> str | None:
+    return shutil.which("uv")
+
+
+def start_helper(command: list[str], restart: list[str] | None, wait_for: int) -> Path:
+    """Run the update once process `wait_for` (this one) has exited, then start `restart`. Returns the log path.
+
+    The helper is copied to the cache folder and run by the base Python, outside the environment it replaces."""
+    folder = cache_dir()
+    folder.mkdir(parents=True, exist_ok=True)
+    script, job, log = folder / "update_helper.py", folder / "update-job.json", folder / "update.log"
+    script.write_text(resources.files(__package__).joinpath("update_helper.py").read_text(encoding="utf-8"))
+    job.write_text(
+        json.dumps({"pid": wait_for, "command": command, "restart": restart, "log": str(log),
+                    "result": str(folder / "update-result.json")}),
+        encoding="utf-8",
+    )  # fmt: skip
+    python = Path(getattr(sys, "_base_executable", sys.executable))
+    if sys.platform == "win32" and (windowless := python.with_name("pythonw.exe")).is_file():
+        python = windowless
+    options: dict = {"close_fds": True, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
+    options["stderr"] = subprocess.DEVNULL
+    if sys.platform == "win32":
+        flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
+        options["creationflags"] = flags
+    else:
+        options["start_new_session"] = True
+    subprocess.Popen([str(python), "-I", str(script), str(job)], **options)
+    return log
+
+
+def last_result() -> tuple[bool, str] | None:
+    """How the last update went, once: (worked, its log), None when none ran since."""
+    path = cache_dir() / "update-result.json"
+    try:
+        result = json.loads(path.read_text(encoding="utf-8"))
+        path.unlink()
+    except (OSError, ValueError):
+        return None
+    try:
+        log = Path(result.get("log", "")).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        log = ""
+    return result.get("code") == 0, log

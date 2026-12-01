@@ -1,22 +1,24 @@
 """The standalone desktop app: `sparknh-reader-desktop [LINK|FILE]`, the spark window without NH Workbench.
 
-Its settings (theme, text size, keys) are a TOML file in the user's config folder, set with the ⚙ button: see
-qt.settings.
+Its settings (theme, text size, keys, updates) are a TOML file in the user's config folder, set with the ⚙ button:
+see qt.settings. It looks for a newer version at start, at most once a day, and offers it in a bar (see update).
 """
 
+import asyncio
 import concurrent.futures
 import logging
 import logging.handlers
+import os
 import sys
 from collections.abc import Callable, Coroutine
 from importlib import resources
 from pathlib import Path
 
-from PySide6.QtCore import QObject, Signal
-from PySide6.QtGui import QIcon
-from PySide6.QtWidgets import QApplication, QDialog, QMessageBox
+from PySide6.QtCore import QObject, Qt, QUrl, Signal
+from PySide6.QtGui import QDesktopServices, QIcon
+from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
 
-from .. import app_name, cache_dir
+from .. import app_name, cache_dir, update
 from .. import keys as spark_keys
 from . import theme as themes
 from .asyncloop import AsyncLoop
@@ -46,6 +48,39 @@ class _Bridge(QObject):
 
 def icon() -> QIcon:
     return QIcon(str(resources.files(__package__).joinpath("icon.svg")))
+
+
+class UpdateBar(QFrame):
+    """The offer of a newer version, above the window's contents."""
+
+    def __init__(self, release: update.Release, on_update: Callable[[], None], on_skip: Callable[[], None]) -> None:
+        super().__init__()
+        self.setFrameShape(QFrame.Shape.StyledPanel)
+        self.label = QLabel(f"SparkNH Reader {release.version} is out (this is {update.current_version()}).")
+        notes = QPushButton("What's new")
+        notes.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(release.notes_url)))
+        self.update_button = QPushButton("Update")
+        self.update_button.setDefault(True)
+        self.update_button.clicked.connect(on_update)
+        self.skip_button = QPushButton("Skip this version")
+        self.skip_button.clicked.connect(on_skip)
+        close = QPushButton("✕")
+        close.setFlat(True)
+        close.setToolTip("Not now: asked again at the next start")
+        close.clicked.connect(self.hide)
+        row = QHBoxLayout(self)
+        row.setContentsMargins(8, 4, 4, 4)
+        row.addWidget(self.label, 1)
+        for button in (notes, self.update_button, self.skip_button, close):
+            row.addWidget(button)
+
+
+def _show_text(parent, title: str, intro: str, text: str) -> None:
+    """A message whose details can be selected and copied (a command, a log)."""
+    box = QMessageBox(QMessageBox.Icon.Information, title, intro, QMessageBox.StandardButton.Ok, parent)
+    box.setInformativeText(text)
+    box.setTextInteractionFlags(Qt.TextInteractionFlag.TextSelectableByMouse)
+    box.exec()
 
 
 class StandaloneHost:
@@ -78,9 +113,60 @@ class StandaloneHost:
         return self._icon
 
     def open_settings(self, window: SparkWindow) -> None:
-        dialog = SettingsDialog(self.settings, self.settings_path, cache_dir(), window)
+        check = (lambda: self.check_updates(window, forced=True)) if self.owns_updates else None
+        dialog = SettingsDialog(self.settings, self.settings_path, cache_dir(), window, check)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             self.apply(dialog.chosen(), window)
+
+    # --- updates
+
+    def check_updates(self, window: SparkWindow, forced: bool = False) -> None:
+        """Look for a newer version in the background; offer it in a bar. Forced, also say when there is none."""
+
+        def done(future: concurrent.futures.Future) -> None:
+            if future.cancelled():
+                return
+            if error := future.exception():
+                log.warning("update check failed: %s", error)
+                if forced:
+                    self.post(lambda: QMessageBox.warning(window, TITLE, f"Could not check for updates: {error}"))
+                return
+            release, reached = future.result() if forced else (future.result(), True)
+            self.post(lambda: self._checked(window, release, reached, forced))
+
+        work = update.check_now if forced else update.check
+        self.submit(asyncio.to_thread(work)).add_done_callback(done)
+
+    def _checked(self, window: SparkWindow, release: update.Release | None, reached: bool, forced: bool) -> None:
+        if release is not None:
+            window.show_banner(
+                UpdateBar(release, lambda: self.update_to(release, window), lambda: self._skip(release, window))
+            )
+        elif forced and not reached:
+            QMessageBox.warning(window, TITLE, "Could not reach PyPI or GitHub to look for a newer version.")
+        elif forced:
+            QMessageBox.information(window, TITLE, f"SparkNH Reader {update.current_version()} is the newest version.")
+
+    def _skip(self, release: update.Release, window: SparkWindow) -> None:
+        update.skip(release)
+        window.show_banner(None)
+
+    def update_to(self, release: update.Release, window: SparkWindow) -> None:
+        """Install the release the way this copy was installed: the app closes, updates and starts again."""
+        install, uv = update.install_info(), update.find_uv()
+        command = update.install_command(install, release, uv) if install and uv else None
+        if command is None:
+            intro = "This copy can't update itself." if uv or install is None else "uv is not on the PATH."
+            _show_text(window, TITLE, intro, update.manual_steps(release, install))
+            return
+        answer = QMessageBox.question(
+            window, TITLE, f"Update to {release.version}? The app closes, updates, and starts again in a moment."
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        exe = install.desktop_exe
+        update.start_helper(command, [str(exe)] if exe and exe.exists() else None, os.getpid())
+        QApplication.instance().quit()
 
     def apply(self, settings: Settings, window: SparkWindow) -> None:
         """Use the settings from now on, in the open window too, and save them."""
@@ -126,9 +212,17 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
     host = StandaloneHost(settings, path)
     window = SparkWindow(host)
     window.show()
+    if (result := update.last_result()) is not None:
+        worked, log_text = result
+        if worked:
+            window._say(f"Updated to SparkNH Reader {update.current_version()}.")
+        else:
+            _show_text(window, TITLE, "The update failed: this is still the version from before.", log_text[-3000:])
     if len(argv) > 1:
         window.source.setEditText(argv[1])
         window.load()
+    if settings.check_updates:
+        host.check_updates(window)
     return host, window
 
 

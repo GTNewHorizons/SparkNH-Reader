@@ -61,7 +61,7 @@ def test_the_boundary_check_resolves_relative_imports():
 
 def test_configure_takes_a_folder_or_a_function(tmp_path, monkeypatch):
     monkeypatch.setattr(sparknh_reader, "_app_name", sparknh_reader._app_name)
-    monkeypatch.setattr(sparknh_reader, "_cache_dir", sparknh_reader._cache_dir)
+    monkeypatch.setattr(sparknh_reader, "_cache_dir", None)  # as before any configure()
     assert sparknh_reader.app_name() == "sparknh-reader"
     assert "sparknh-reader" in sparknh_reader.cache_dir().parts  # unconfigured: its own platformdirs folder
     sparknh_reader.configure("other-app", tmp_path)

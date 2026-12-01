@@ -38,13 +38,24 @@ folders. Changes apply at once. They're kept in `config.toml` in the user's conf
 `~/Library/Application Support/sparknh-reader` on macOS), which can also be edited by hand:
 
 ```toml
-theme = "nord"      # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"
-font_size = 12      # points
+theme = "nord"        # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"
+font_size = 12        # points
+check_updates = false # don't look for a newer version at start
 [keys]
-spark_callers = "k" # an action id from src/sparknh_reader/keys.py -> its letter
+spark_callers = "k"   # an action id from src/sparknh_reader/keys.py -> its letter
 ```
 
 Downloaded profiles are kept in the cache folder next to it, and the app lists them.
+
+### Updates
+
+At start, at most once a day, the app asks PyPI (once it's published there) or else the GitHub releases for a newer
+version, and offers it in a bar: What's new, Update, or Skip this version. Settings has "Check now".
+
+Update works when the reader was installed with `uv tool install`: the app closes, a small helper installs the new
+version the same way (keeping the desktop extra), and starts the app again. If that fails, the next start says so
+and shows uv's log. Any other install (a checkout, pip, uvx) shows the command to run instead. On the command line,
+`sparknh-reader update` does the same, and `sparknh-reader update --check` only says whether one is out.
 
 ## Development
 
