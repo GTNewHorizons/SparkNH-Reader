@@ -27,9 +27,11 @@ from . import app_name, cache_dir
 
 NAME = "sparknh-reader"
 REPO = "https://github.com/GTNewHorizons/SparkNH-Reader"
-GITHUB_LATEST = "https://api.github.com/repos/GTNewHorizons/SparkNH-Reader/releases/latest"
+# The list, not releases/latest: that one leaves prereleases out, so a prerelease copy would never see the next one
+GITHUB_RELEASES = "https://api.github.com/repos/GTNewHorizons/SparkNH-Reader/releases?per_page=30"
 PYPI_JSON = f"https://pypi.org/pypi/{NAME}/json"
 CHECK_EVERY = 24 * 3600  # seconds
+NOT_FOUND = "Found no release on PyPI or GitHub: offline, or none published yet for this kind of version."
 _WHEEL = re.compile(r"^sparknh_reader-([^-]+)-py3-none-any\.whl$")
 _VERSION = re.compile(r"^v?(\d+(?:\.\d+)*)(?:(a|b|rc)(\d+))?(?:\.post(\d+))?(?:\.dev(\d+))?$")
 _PRE = {"a": 0, "b": 1, "rc": 2}
@@ -82,34 +84,62 @@ def is_newer(version: str, than: str) -> bool:
     return a is not None and b is not None and a > b
 
 
-def _get_json(url: str) -> dict:
+def is_prerelease(version: str) -> bool:
+    key = version_key(version)
+    return key is not None and (key[1] != 3 or key[4][0] == 0)  # a, b, rc or dev
+
+
+def _wanted(version: str, prereleases: bool) -> bool:
+    return version_key(version) is not None and (prereleases or not is_prerelease(version))
+
+
+def _get_json(url: str) -> dict | list:
     request = urllib.request.Request(url, headers={"User-Agent": app_name(), "Accept": "application/json"})
     with urllib.request.urlopen(request, timeout=10) as response:
         return json.load(response)
 
 
-def _from_pypi() -> Release:
+def _from_pypi(prereleases: bool) -> Release | None:
     data = _get_json(PYPI_JSON)
-    version = data["info"]["version"]
-    wheel = next((u["url"] for u in data.get("urls", []) if u.get("packagetype") == "bdist_wheel"), "")
+    files = {
+        version: [f for f in found if not f.get("yanked")]
+        for version, found in data.get("releases", {}).items()
+        if _wanted(version, prereleases)
+    }
+    versions = [v for v, found in files.items() if found]
+    if not versions:
+        return None
+    version = max(versions, key=version_key)
+    wheel = next((f["url"] for f in files[version] if f.get("packagetype") == "bdist_wheel"), "")
     return Release(version, f"{REPO}/releases", wheel, True)
 
 
-def _from_github() -> Release:
-    data = _get_json(GITHUB_LATEST)
-    version, wheel = data["tag_name"].removeprefix("v"), ""
-    for asset in data.get("assets", []):
-        if m := _WHEEL.match(asset.get("name", "")):
-            version, wheel = m[1], asset["browser_download_url"]  # the wheel's version is the normalised one
-    return Release(version, data.get("html_url") or f"{REPO}/releases", wheel, False)
+def _from_github(prereleases: bool) -> Release | None:
+    found = []
+    for release in _get_json(GITHUB_RELEASES):
+        if release.get("draft") or (release.get("prerelease") and not prereleases):
+            continue
+        version, wheel = release["tag_name"].removeprefix("v"), ""
+        for asset in release.get("assets", []):
+            if m := _WHEEL.match(asset.get("name", "")):
+                version, wheel = m[1], asset["browser_download_url"]  # the wheel's version is the normalised one
+        if _wanted(version, prereleases):
+            found.append(Release(version, release.get("html_url") or f"{REPO}/releases", wheel, False))
+    return max(found, key=lambda r: version_key(r.version)) if found else None
 
 
-def latest_release() -> Release | None:
-    """The newest release, None when neither PyPI nor GitHub can be reached or has one."""
+def latest_release(prereleases: bool | None = None) -> Release | None:
+    """The newest release on PyPI, else on GitHub; None when neither can be reached or has one.
+
+    As pip does, prereleases count only for a copy that is one itself (unless `prereleases` says otherwise): a
+    stable copy is offered stable releases, a prerelease copy the newest of either."""
+    if prereleases is None:
+        prereleases = is_prerelease(current_version())
     for fetch in (_from_pypi, _from_github):
         try:
-            return fetch()
-        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError):
+            if (release := fetch(prereleases)) is not None:
+                return release
+        except (urllib.error.URLError, OSError, ValueError, KeyError, TypeError, AttributeError):
             continue
     return None
 

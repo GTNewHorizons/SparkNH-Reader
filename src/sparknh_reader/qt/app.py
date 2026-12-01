@@ -143,7 +143,7 @@ class StandaloneHost:
                 UpdateBar(release, lambda: self.update_to(release, window), lambda: self._skip(release, window))
             )
         elif forced and not reached:
-            QMessageBox.warning(window, TITLE, "Could not reach PyPI or GitHub to look for a newer version.")
+            QMessageBox.warning(window, TITLE, update.NOT_FOUND)
         elif forced:
             QMessageBox.information(window, TITLE, f"SparkNH Reader {update.current_version()} is the newest version.")
 

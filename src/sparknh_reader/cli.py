@@ -162,7 +162,7 @@ def update_command(
 
     release, reached = update.check_now()
     if not reached:
-        err.print("[bold red]Could not reach PyPI or GitHub to look for a newer version.")
+        err.print(f"[bold red]{update.NOT_FOUND}")
         raise typer.Exit(1)
     if release is None:
         out.print(f"sparknh-reader {update.current_version()} is the newest version.")

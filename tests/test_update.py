@@ -26,19 +26,30 @@ def test_versions_sort_as_pep_440_says():
     assert not update.is_newer("nonsense", "1.0") and update.version_key("1.0-snapshot") is None
 
 
+def _github(tag: str, version: str, prerelease: bool = False, draft: bool = False) -> dict:
+    return {
+        "tag_name": tag,
+        "prerelease": prerelease,
+        "draft": draft,
+        "html_url": f"https://github.com/x/releases/tag/{tag}",
+        "assets": [
+            {"name": f"sparknh_reader-{version}.tar.gz", "browser_download_url": f"https://x/{version}.tar.gz"},
+            {"name": f"sparknh_reader-{version}-py3-none-any.whl", "browser_download_url": f"https://x/{version}.whl"},
+        ],
+    }
+
+
 def test_latest_release_from_pypi_else_github(monkeypatch):
     import urllib.error
 
     pages = {
         update.PYPI_JSON: urllib.error.HTTPError(update.PYPI_JSON, 404, "Not Found", {}, None),
-        update.GITHUB_LATEST: {
-            "tag_name": "1.1.0-pre",
-            "html_url": "https://github.com/x/releases/tag/1.1.0-pre",
-            "assets": [
-                {"name": "sparknh_reader-1.1.0rc0.tar.gz", "browser_download_url": "https://x/a.tar.gz"},
-                {"name": "sparknh_reader-1.1.0rc0-py3-none-any.whl", "browser_download_url": "https://x/a.whl"},
-            ],
-        },
+        update.GITHUB_RELEASES: [  # newest first, as GitHub lists them; one draft, never offered
+            _github("1.2.0-pre", "1.2.0rc0", prerelease=True),
+            _github("1.3.0", "1.3.0", draft=True),
+            _github("1.1.0", "1.1.0"),
+            _github("1.1.0-pre", "1.1.0rc0", prerelease=True),
+        ],
     }
 
     def get(url):
@@ -48,16 +59,32 @@ def test_latest_release_from_pypi_else_github(monkeypatch):
         return page
 
     monkeypatch.setattr(update, "_get_json", get)
-    assert REAL_LATEST_RELEASE() == update.Release(  # not on PyPI: GitHub, with the wheel's normalised version
-        "1.1.0rc0", "https://github.com/x/releases/tag/1.1.0-pre", "https://x/a.whl", False
+    # A stable copy is offered stable releases; a prerelease copy also prereleases, with the normalised version
+    assert REAL_LATEST_RELEASE(prereleases=False) == update.Release(
+        "1.1.0", "https://github.com/x/releases/tag/1.1.0", "https://x/1.1.0.whl", False
     )
+    assert REAL_LATEST_RELEASE(prereleases=True).version == "1.2.0rc0"
+    monkeypatch.setattr(update, "current_version", lambda: "1.1.0rc0")
+    assert REAL_LATEST_RELEASE().version == "1.2.0rc0"  # it follows what runs
+    pages[update.GITHUB_RELEASES] = [_github("1.0.0-pre", "1.0.0rc0", prerelease=True)]
+    assert REAL_LATEST_RELEASE(prereleases=False) is None  # only prereleases out: nothing for a stable copy
+
     pages[update.PYPI_JSON] = {
-        "info": {"version": "1.2.0"},
-        "urls": [{"packagetype": "sdist", "url": "s"}, {"packagetype": "bdist_wheel", "url": "w"}],
+        "releases": {
+            "1.2.0": [{"packagetype": "sdist", "url": "s"}, {"packagetype": "bdist_wheel", "url": "w"}],
+            "1.3.0": [{"packagetype": "bdist_wheel", "url": "yanked", "yanked": True}],
+            "1.4.0rc1": [{"packagetype": "bdist_wheel", "url": "pre"}],
+        },
     }
-    assert REAL_LATEST_RELEASE() == update.Release("1.2.0", f"{update.REPO}/releases", "w", True)
-    pages[update.PYPI_JSON] = pages[update.GITHUB_LATEST] = urllib.error.URLError("offline")
+    assert REAL_LATEST_RELEASE(prereleases=False) == update.Release("1.2.0", f"{update.REPO}/releases", "w", True)
+    assert REAL_LATEST_RELEASE(prereleases=True).wheel_url == "pre"
+    pages[update.PYPI_JSON] = pages[update.GITHUB_RELEASES] = urllib.error.URLError("offline")
     assert REAL_LATEST_RELEASE() is None
+
+
+def test_prereleases_are_told_apart():
+    assert all(update.is_prerelease(v) for v in ("1.0rc0", "1.0a1", "1.0b2", "1.0.dev3", "1.0rc1.dev1"))
+    assert not any(update.is_prerelease(v) for v in ("1.0", "1.0.0", "1.0.post1", "nonsense"))
 
 
 def test_checks_once_a_day_and_skips(monkeypatch):
@@ -140,7 +167,7 @@ def test_cli_update(monkeypatch):
     runner = CliRunner()
     monkeypatch.setattr(update, "current_version", lambda: "1.0.0")
     res = runner.invoke(app, ["update"])
-    assert res.exit_code == 1 and "Could not reach" in res.output
+    assert res.exit_code == 1 and "Found no release" in res.output
     monkeypatch.setattr(update, "latest_release", lambda: NEW)
     res = runner.invoke(app, ["update", "--check"])
     assert res.exit_code == 0 and "9.0.0 is out (this is 1.0.0)" in res.output
