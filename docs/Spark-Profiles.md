@@ -1,54 +1,66 @@
-# spark profiles
+# Reading spark profiles
 
-Turns a [spark](https://spark.lucko.me) link, the one players paste when reporting lag, into a short report that
-people and LLMs can both read: a few thousand tokens of text, no screenshots. It needs no checkouts.
+SparkNH Reader turns a [spark](https://spark.lucko.me) link, the one players paste when reporting lag, into
+something you can read at a glance: an overview with the numbers that matter, browsable call trees and tables, and
+a short text report that people and LLMs can both read (a few thousand tokens, no screenshots).
 
-In either UI: **Tools** tab, Enter on **spark**, then paste a link or a code, or pick a saved profile. From the
-command line:
+It reads CPU profiles (`/spark profiler`), heap summaries (`/spark heapsummary`) and health reports
+(`/spark health upload`), from upstream spark and from [SparkNH](https://github.com/GTNewHorizons/sparkNH), whose
+extra data the spark web viewer doesn't show. A link, its code, or a downloaded `.sparkprofile`, `.sparkheap` or
+`.sparkhealth` file all work. Downloads are kept, and listed for opening again. The name and UUID of whoever
+recorded a profile are left out of everything it shows.
 
-```
-nh-workbench tools spark summary https://spark.lucko.me/XXXXXXXXXX
-nh-workbench tools spark tree XXXXXXXXXX makeCrater                 # what a method calls, all call sites merged
-nh-workbench tools spark callers XXXXXXXXXX ASMEventHandler.invoke  # who calls it
-nh-workbench tools spark compare EARLIER LATER                      # two heap summaries: what grew
-```
+Installing it is in the [README](../README.md).
 
 ## Desktop UI
 
-![The spark window's overview of a profile whose slow ticks are mostly world generation](images/spark-overview.png)
+Paste a link or a code and press Enter (or Load), or pick a saved profile from the list.
+
+![The overview of a profile whose slow ticks are mostly world generation](images/spark-overview.png)
 
 | Tab | What it shows |
 |---|---|
-| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, each with its main numbers, a coloured stripe when one looks wrong, and a sparkline of the last hour when spark sends its metrics (the profile's span shaded; hover for the values then). TPS over 20 shows as catching up: the server making up for ticks it lost. The findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute (when the profile has more than one), the machine and Java. Click a minute in the chart to show only that minute in every tab. |
+| Overview | Cards for TPS, tick time, CPU, memory, GC pauses and the world, each with its main numbers, a coloured stripe when one looks wrong, and a sparkline of the last hour when spark sends its metrics (the profile's span shaded; hover for the values then). TPS over 20 shows as catching up: the server making up for ticks it lost. Then the findings, a bar of where the main thread's time goes (hover a part for its mods), a chart of each minute (when the profile has more than one), the machine and Java. Click a minute in the chart to show only that minute in every tab. |
 | Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts; shares of 5% and more are orange, 10% and more red; the busiest mods have a colour each (the same in every tab); Minecraft, Forge and Java frames are greyed. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
 | Methods, Mods | Sortable, filterable tables of own and total time. Double click a mod to list its methods. |
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
 | Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
-| Text report | The report itself, with the same keys as the terminal UI. |
+| Text report | The report itself, which you can walk through with the keys below. |
 
-- **Copy report for an LLM** (`y`) is always at the top. It copies what the Text report tab shows.
+- **Copy report for an LLM** is always at the top. It copies what the Text report tab shows.
 - The thread picker switches every tab to another thread.
 - The saved profiles list shows when each was recorded and downloaded. The cross deletes one (it asks first).
 
 ![The call tree of the same profile: chunk generation set off by a Galacticraft packet](images/spark-call-tree.png)
 
-## Terminal UI
+### Keys
 
-The report and these keys (the defaults: change them in Settings > Keys, in either UI):
+The letters are the defaults; Settings (⚙) changes them.
 
 | Key | Action |
 |---|---|
-| `Enter` | On a method: what it calls. On one of the worst minutes: only that minute |
-| `t` / `c` | What the method on the cursor line calls / who calls it (asks for a method when the line has none) |
-| `w` / `h` | Pick a minute / a thread |
+| `Enter`, double click, `t` | On a method: what it calls. On one of the worst minutes: only that minute |
+| `c` | Who calls the method on the cursor line |
 | `s` | Straight back to the summary |
-| `y` / `e` | Copy the report (for an LLM) / save it as a file |
-| `o` / `r` | Open another profile / download this one again |
-| `m` | On a heap summary: compare it with another one |
-| `Esc` | Step back (on the summary: close). In the desktop window, `Esc` never closes. |
-| `q` | Close |
+| `y` | Copy the report for an LLM |
+| `Esc`, `Backspace` | Step back (in the call tree: back to the whole thread) |
+
+### Settings and updates
+
+The ⚙ button next to Load sets the theme, the text size and the keys, adds the app to the Start menu (Windows) or
+the app menu (Linux), and opens the settings and saved profiles folders. The app also looks for a newer version
+at start, at most once a day, and offers it in a bar at the top; the README has the details.
 
 ## Command line
+
+```
+sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
+sparknh-reader tree XXXXXXXXXX makeCrater                 # what a method calls, all call sites merged
+sparknh-reader callers XXXXXXXXXX ASMEventHandler.invoke  # who calls it
+sparknh-reader compare EARLIER LATER                      # two heap summaries: what grew
+```
+
+A method is any part of `Class.method`, in any case. `--help` after any command lists its options; the main ones:
 
 | Option | Effect |
 |---|---|
@@ -56,9 +68,6 @@ The report and these keys (the defaults: change them in Settings > Keys, in eith
 | `--window ID` | Only that minute, as listed under "Worst minutes". Repeatable |
 | `--min`, `--lines` | How much of the call tree to show |
 | `--refresh` | Download again instead of using the saved copy |
-
-A link, a code, or a downloaded `.sparkprofile` / `.sparkheap` / `.sparkhealth` file all work. Downloads are kept in the cache
-folder under `spark`. The name and UUID of whoever recorded the profile are left out of every report.
 
 ## Reading a report
 
@@ -68,9 +77,9 @@ In order, a summary has:
    changes what the percentages mean), TPS and tick times, memory and GC, the machine, Java and JVM arguments.
 2. **Findings:** what stands out (below).
 3. **Worst minutes**, numbered from 1, with the number that works with `--window`.
-4. **The last hour**, when spark sends its metrics (GTNH's spark build does): TPS, tick time, CPU, heap,
-   allocation, players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before
-   the profile started.
+4. **The last hour**, when spark sends its metrics (SparkNH does): TPS, tick time, CPU, heap, allocation,
+   players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before the profile
+   started.
 5. **Entities** by type, by world, and the busiest chunks with their block coordinates.
 6. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
 
@@ -120,10 +129,9 @@ what grew, which is how a leak shows.
   - A method stable 12 left unnamed takes the name from the nearest later version (1.8.9, 1.10.2, then 1.12),
     with its id kept: `updateBlocks/func_147456_g`. The 1.7.10 code still calls it `func_147456_g`.
   - A mixin's suffix stays: `renderWorld$surround`.
-- **Mods:** profiles from the GTNH spark build say which mod a class comes from, and which mod's mixin merged a
-  method into another class: its `handler$...` frames in Minecraft's classes count for that mod. Older profiles
-  don't, so the tool ships a table of package prefixes per mod. A package it doesn't know shows as
-  `<package> (package)`.
+- **Mods:** SparkNH profiles say which mod a class comes from, and which mod's mixin merged a method into another
+  class: its `handler$...` frames in Minecraft's classes count for that mod. Upstream spark's don't, so the reader
+  ships a table of package prefixes per mod. A package it doesn't know shows as `<package> (package)`.
 - **Own time per mod:** time in libraries (Java, netty, fastutil, guava, LWJGL…) and native code counts for the
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
 - **Waiting:** the main thread's sleep until the next tick (or, on a client, the next frame) is listed as
@@ -138,11 +146,11 @@ what grew, which is how a leak shows.
 
 ## Skill for Claude Code, Codex and OpenCode
 
-A `spark-profile` skill lets coding agents read a spark link pasted in any project with these commands, instead
-of opening the web viewer. Install it from the command line, or with F2 where the spark screen asks for a link:
+A `spark-profile` skill lets coding agents read a spark link pasted in any project with the commands above,
+instead of opening the web viewer (a JavaScript page without the data).
 
 ```
-nh-workbench tools install-skill    # for the agents found in your home folder; --for claude|codex|opencode|all
+sparknh-reader install-skill    # for the agents found in your home folder; --for claude|codex|opencode|all
 ```
 
 It goes in `~/.claude/skills` (Claude Code), `~/.agents/skills` (Codex) or `~/.config/opencode/skills`
@@ -153,6 +161,6 @@ command (`commands/spark.md` next to the skills folder) that loads it: `/spark h
 
 The skill runs through a small launcher that needs only uv, and uses, in this order:
 
-1. the checkout it was installed from
-2. `nh-workbench` (or the old `gtnh-dev`) on PATH
-3. the published version from GitHub, through `uvx`. The agent then offers once to point it at a checkout.
+1. the checkout it was installed from (when installed from one)
+2. `sparknh-reader` on PATH (a `uv tool install`)
+3. the published version, through `uvx`. The agent then offers once to point it at a checkout.

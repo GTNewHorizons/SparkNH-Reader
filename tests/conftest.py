@@ -25,7 +25,8 @@ def own_menu_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
     """Menu entries go to a temporary folder, never the real Start menu or app menu."""
     from sparknh_reader import shortcut
 
-    menu, data = tmp_path_factory.mktemp("menu"), tmp_path_factory.mktemp("data")
+    menu = tmp_path_factory.mktemp("menu")
+    data = tmp_path_factory.mktemp("data") / "sparknh-reader"  # missing, as before the first entry is made
     real_path = shortcut.path
     monkeypatch.setattr(shortcut, "path", lambda base=None: real_path(base or menu))
     monkeypatch.setattr(shortcut, "_data_dir", lambda: data)

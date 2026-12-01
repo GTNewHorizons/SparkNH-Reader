@@ -41,7 +41,7 @@ from .. import keys as spark_keys
 from .. import shortcut
 from . import theme as themes
 
-# The keys the desktop window uses; the rest are NH Workbench's terminal UI's.
+# The keys the desktop window uses; the rest are for a terminal UI.
 DESKTOP_KEYS = [a for a in spark_keys.ACTIONS if "(terminal UI)" not in a.label]
 REPO = "https://github.com/GTNewHorizons/SparkNH-Reader"
 

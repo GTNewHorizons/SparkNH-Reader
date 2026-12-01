@@ -38,11 +38,28 @@ def test_the_launcher_comes_from_the_uv_receipt_first(tmp_path, monkeypatch):
 
 
 def test_no_launcher_no_entry(monkeypatch):
-    monkeypatch.setattr(shortcut, "desktop_exe", lambda: None)
+    monkeypatch.setattr(shortcut, "desktop_exe", lambda: None)  # what Linux starts
+    monkeypatch.setattr(shortcut, "windowless", lambda prefix=None: None)  # what Windows starts
     if shortcut.supported():
-        with pytest.raises(OSError, match="not installed"):
+        with pytest.raises(OSError, match="not installed|no windowless Python"):
             shortcut.install()
     assert not shortcut.exists()
+
+
+def test_windowless_start_in_this_environment(tmp_path):
+    home = tmp_path / "python"
+    home.mkdir()
+    (home / "pythonw.exe").write_text("")
+    env = tmp_path / "env"
+    env.mkdir()
+    (env / "pyvenv.cfg").write_text(f"home = {home}\nversion_info = 3.12\n", encoding="utf-8")
+    command, extra = shortcut.windowless(env)
+    assert command == [str(home / "pythonw.exe"), "-m", "sparknh_reader.qt.app"]
+    assert extra == {"__PYVENV_LAUNCHER__": str(env / "Scripts" / "pythonw.exe")}  # it runs in env, not in home
+    (env / "pythonw.exe").write_text("")
+    (env / "pyvenv.cfg").unlink()  # a plain Python install: its own pythonw, nothing to tell it
+    assert shortcut.windowless(env) == ([str(env / "pythonw.exe"), "-m", "sparknh_reader.qt.app"], {})
+    assert shortcut.windowless(tmp_path / "nothing") is None
 
 
 @pytest.mark.skipif(not sys.platform.startswith("linux"), reason="app menu entries are Linux'")
@@ -56,16 +73,21 @@ def test_linux_app_menu_entry(tmp_path):
 
 @windows_only
 def test_windows_start_menu_shortcut(tmp_path):
-    exe = Path(sys.prefix) / "Scripts" / "sparknh-reader-desktop.exe"
-    where = shortcut.install(exe=exe)
+    where = shortcut.install()
     assert where.name == "SparkNH Reader.lnk" and shortcut.exists()
     read = subprocess.run(
         ["powershell", "-NoProfile", "-Command",
-         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK); $s.TargetPath; $s.IconLocation"],
+         "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LNK); "
+         "$s.TargetPath; $s.Arguments; $s.IconLocation"],
         env={**__import__("os").environ, "LNK": str(where)}, capture_output=True, text=True, check=True,
     )  # fmt: skip
-    target, icon = read.stdout.splitlines()
-    assert Path(target) == exe and icon.endswith("icon.ico,0") and Path(icon[:-2]).is_file()
+    target, arguments, icon = read.stdout.splitlines()
+    assert Path(target) == Path(shortcut.windowless()[0][0]) and Path(target).name == "pythonw.exe"  # no console
+    script = Path(arguments.strip('"'))
+    assert script.name == "launch.pyw" and repr(sys.prefix) in script.read_text(encoding="utf-8")
+    compile(script.read_text(encoding="utf-8"), str(script), "exec")
+    assert icon.endswith("icon.ico,0") and Path(icon[:-2]).is_file()
+    assert not shortcut.refresh()  # the same Python: nothing to redo
     assert shortcut.remove() and not shortcut.exists() and not shortcut.remove()
 
 

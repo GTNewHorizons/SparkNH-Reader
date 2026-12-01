@@ -39,7 +39,7 @@ def test_launcher_without_a_checkout(tmp_path, monkeypatch):
     assert "no local checkout set" in res.stderr
 
     bad = launcher(folder, "--set-checkout", str(tmp_path))
-    assert bad.returncode == 2 and "not a SparkNH Reader or NH Workbench checkout" in bad.stderr
+    assert bad.returncode == 2 and "not a SparkNH Reader checkout" in bad.stderr
     good = launcher(folder, "--set-checkout", str(REPO))
     assert good.returncode == 0 and (folder / "checkout.txt").read_text(encoding="utf-8") == str(REPO)
 
@@ -110,7 +110,7 @@ def test_refresh_updates_installed_skills_and_keeps_their_checkout(tmp_path, mon
     (folder / "checkout.txt").write_text("C:/elsewhere", encoding="utf-8")
 
     assert skill.refresh_installed() == ["claude"]
-    assert "NH Workbench" in (folder / "SKILL.md").read_text(encoding="utf-8") and (folder / "spark.py").is_file()
+    assert "SparkNH Reader" in (folder / "SKILL.md").read_text(encoding="utf-8") and (folder / "spark.py").is_file()
     assert (folder / "checkout.txt").read_text(encoding="utf-8") == "C:/elsewhere"
     assert not (tmp_path / ".agents").exists()  # not installed for Codex: left alone
 

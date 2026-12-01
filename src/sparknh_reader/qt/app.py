@@ -1,4 +1,4 @@
-"""The standalone desktop app: `sparknh-reader-desktop [LINK|FILE]`, the spark window without NH Workbench.
+"""The standalone desktop app: `sparknh-reader-desktop [LINK|FILE]`, the spark window as an app of its own.
 
 Its settings (theme, text size, keys, updates) are a TOML file in the user's config folder, set with the ⚙ button:
 see qt.settings. It looks for a newer version at start, at most once a day, and offers it in a bar (see update).
@@ -164,8 +164,8 @@ class StandaloneHost:
         )
         if answer != QMessageBox.StandardButton.Yes:
             return
-        exe = install.desktop_exe
-        update.start_helper(command, [str(exe)] if exe and exe.exists() else None, os.getpid())
+        restart, restart_env = update.restart_command() or (None, {})
+        update.start_helper(command, restart, os.getpid(), restart_env)
         QApplication.instance().quit()
 
     def apply(self, settings: Settings, window: SparkWindow) -> None:
@@ -246,6 +246,11 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
         window.load()
     if settings.check_updates:
         host.check_updates(window)
+    # An update may have moved the environment to another Python, which the Windows shortcut starts directly
+    refreshing = host.submit(asyncio.to_thread(shortcut.refresh))
+    refreshing.add_done_callback(
+        lambda f: f.cancelled() or not f.exception() or log.warning("shortcut: %s", f.exception())
+    )
     return host, window
 
 

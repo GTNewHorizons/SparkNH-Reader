@@ -3,8 +3,8 @@
 # ///
 """Run the spark reader's commands wherever it lives. Used by the spark-profile skill for coding agents.
 
-Order: the checkout saved next to this file (--set-checkout PATH: SparkNH Reader, or NH Workbench which bundles it),
-else sparknh-reader or nh-workbench on PATH, else the published version through uvx. Standard library only, so
+Order: the checkout saved next to this file (--set-checkout PATH), else sparknh-reader on PATH, else the
+published version through uvx. Standard library only, so
 `uv run --no-project spark.py` needs nothing else.
 """
 
@@ -15,7 +15,7 @@ from pathlib import Path
 
 SAVED = Path(__file__).resolve().parent / "checkout.txt"
 PUBLISHED = "git+https://github.com/GTNewHorizons/SparkNH-Reader"  # TODO: the release wheel's URL from v1.0.0 on
-# Project name in pyproject.toml -> the command that runs the reports. gtnh-devenv-tools is NH Workbench's old name.
+# Project name in pyproject.toml -> the command that runs the reports; the others are apps that bundle the reader.
 COMMANDS = {
     "sparknh-reader": ["sparknh-reader"],
     "nh-workbench": ["nh-workbench", "tools", "spark"],
@@ -24,7 +24,7 @@ COMMANDS = {
 
 
 def checkout_command(path: Path) -> list[str] | None:
-    """The command of the SparkNH Reader or NH Workbench checkout at path, None when it is not one."""
+    """The command of the checkout at path, None when it is not one."""
     try:
         text = (path / "pyproject.toml").read_text(encoding="utf-8")
     except OSError:
@@ -58,7 +58,7 @@ def main() -> int:
         path = Path(args[1]).expanduser().resolve()
         if not checkout_command(path):
             print(
-                f"{path} is not a SparkNH Reader or NH Workbench checkout (no matching pyproject.toml)", file=sys.stderr
+                f"{path} is not a SparkNH Reader checkout (no matching pyproject.toml)", file=sys.stderr
             )
             return 2
         SAVED.write_text(str(path), encoding="utf-8")

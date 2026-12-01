@@ -1,10 +1,16 @@
 """A Start menu entry (Windows) or an app menu entry (Linux) for the desktop app, so it opens like any other app.
 
-`uv tool install` puts sparknh-reader-desktop on the PATH but adds no menu entry. This makes one that starts that
-launcher, with the app's icon copied to its data folder (it outlives updates, which replace the environment).
-macOS has no such menu folder: there it isn't offered.
+`uv tool install` puts sparknh-reader-desktop on the PATH but adds no menu entry. This makes one, with the app's icon
+copied to its data folder (it outlives updates, which replace the environment). macOS has no such menu folder: there
+it isn't offered.
+
+Windows: uv makes an environment's pythonw.exe a copy of its python.exe, a console program, and the
+sparknh-reader-desktop.exe launcher starts that one: a console window would open behind the app. So the shortcut
+runs the base Python's own pythonw.exe on launch.pyw, which starts the app with that same windowless Python, told
+which environment it runs in (`windowless()`).
 """
 
+import json
 import os
 import shutil
 import subprocess
@@ -18,6 +24,41 @@ from . import app_name
 TITLE = "SparkNH Reader"
 COMMENT = "Read spark profiles of GT New Horizons servers and clients"
 EXE = "sparknh-reader-desktop"
+LAUNCHER = "__PYVENV_LAUNCHER__"  # how a venv's launcher tells the base Python which environment it runs in
+
+_LAUNCH_PYW = '''"""Starts SparkNH Reader without a console window.
+
+Its Start menu shortcut runs this with a windowless Python. Written by `sparknh-reader install-shortcut`, for the
+environment below.
+"""
+
+import os
+import subprocess
+import sys
+from pathlib import Path
+
+ENV = Path({env!r})
+
+
+def main() -> None:
+    env, home = dict(os.environ), None
+    try:
+        for line in (ENV / "pyvenv.cfg").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "home":
+                home = Path(value.strip())
+    except OSError:
+        pass
+    if home is None:  # not a virtual environment: its own pythonw
+        python = ENV / "pythonw.exe"
+    else:  # read at every start: an update may have moved the environment to another Python
+        python = home / "pythonw.exe"
+        env["{launcher}"] = str(ENV / "Scripts" / "pythonw.exe")
+    subprocess.Popen([str(python), "-m", "sparknh_reader.qt.app", *sys.argv[1:]], env=env, close_fds=True)
+
+
+main()
+'''
 
 
 def supported() -> bool:
@@ -64,6 +105,30 @@ def desktop_exe() -> Path | None:
     return Path(found) if found else None
 
 
+def _base_home(prefix: Path) -> Path | None:
+    """The base Python's folder of the virtual environment at prefix, None when it isn't one."""
+    try:
+        for line in (prefix / "pyvenv.cfg").read_text(encoding="utf-8").splitlines():
+            key, _, value = line.partition("=")
+            if key.strip() == "home":
+                return Path(value.strip())
+    except OSError:
+        pass
+    return None
+
+
+def windowless(prefix: Path | None = None) -> tuple[list[str], dict[str, str]] | None:
+    """Windows: the command and extra environment that start the desktop app with no console window, in the
+    environment at prefix (this one by default); None when there is no windowless Python for it."""
+    prefix = Path(prefix or sys.prefix)
+    home = _base_home(prefix)
+    python = (home or prefix) / "pythonw.exe"
+    if not python.is_file():
+        return None
+    extra = {LAUNCHER: str(prefix / "Scripts" / "pythonw.exe")} if home else {}
+    return [str(python), "-m", "sparknh_reader.qt.app"], extra
+
+
 def _icon(name: str) -> Path:
     """The icon file, copied out of the package to the data folder."""
     target = _data_dir() / name
@@ -101,30 +166,64 @@ def _powershell(script: str, env: dict[str, str]) -> None:
         raise OSError(result.stderr.strip() or f"powershell exited with {result.returncode}")
 
 
+def _windows_shortcut(target: Path) -> None:
+    started = windowless()
+    if started is None:
+        raise OSError(f"no windowless Python (pythonw.exe) for {sys.prefix}")
+    python = started[0][0]
+    script = _data_dir() / "launch.pyw"
+    script.parent.mkdir(parents=True, exist_ok=True)
+    script.write_text(_LAUNCH_PYW.format(env=sys.prefix, launcher=LAUNCHER), encoding="utf-8")
+    # Values go through the environment: nothing to quote inside the PowerShell script
+    _powershell(
+        "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SNR_LINK); "
+        "$s.TargetPath = $env:SNR_TARGET; $s.Arguments = '\"' + $env:SNR_SCRIPT + '\"'; "
+        "$s.IconLocation = $env:SNR_ICON; $s.Description = $env:SNR_COMMENT; "
+        "$s.WorkingDirectory = $env:USERPROFILE; $s.Save()",
+        {
+            "SNR_LINK": str(target),
+            "SNR_TARGET": python,
+            "SNR_SCRIPT": str(script),
+            "SNR_ICON": str(_icon("icon.ico")),
+            "SNR_COMMENT": COMMENT,
+        },
+    )
+    (_data_dir() / "shortcut.json").write_text(json.dumps({"python": python}), encoding="utf-8")
+
+
 def install(base: Path | None = None, exe: Path | None = None) -> Path:
     """Make the menu entry and return where it is. Raises OSError when it can't (no launcher, no desktop extra)."""
     if not supported():
         raise OSError(f"no {menu_name()} entry on this system")
-    exe = exe or desktop_exe()
-    if exe is None:
-        raise OSError(f"{EXE} is not installed: install sparknh-reader with the desktop extra")
     if find_spec("PySide6") is None:
         raise OSError("the desktop extra is not installed: install sparknh-reader[desktop]")
     target = path(base)
     target.parent.mkdir(parents=True, exist_ok=True)
     if sys.platform == "win32":
-        # Values go through the environment: nothing to quote inside the script
-        script = (
-            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:SNR_LINK); "
-            "$s.TargetPath = $env:SNR_TARGET; $s.IconLocation = $env:SNR_ICON; "
-            "$s.Description = $env:SNR_COMMENT; $s.WorkingDirectory = $env:USERPROFILE; $s.Save()"
-        )
-        env = {"SNR_LINK": str(target), "SNR_TARGET": str(exe), "SNR_ICON": str(_icon("icon.ico"))}
-        _powershell(script, env | {"SNR_COMMENT": COMMENT})
+        _windows_shortcut(target)
     else:
+        exe = exe or desktop_exe()
+        if exe is None:
+            raise OSError(f"{EXE} is not installed: install sparknh-reader with the desktop extra")
         target.write_text(desktop_entry(exe, _icon("icon.svg")), encoding="utf-8")
         target.chmod(0o755)
     return target
+
+
+def refresh(base: Path | None = None) -> bool:
+    """Windows: make the shortcut again when the Python it starts has changed (an update moved the environment to
+    another one); True when it did. The desktop app runs this at start."""
+    if sys.platform != "win32" or not exists(base):
+        return False
+    started = windowless()
+    try:
+        recorded = json.loads((_data_dir() / "shortcut.json").read_text(encoding="utf-8")).get("python")
+    except (OSError, ValueError):
+        recorded = None
+    if started is None or recorded == started[0][0]:
+        return False
+    install(base)
+    return True
 
 
 def remove(base: Path | None = None) -> bool:

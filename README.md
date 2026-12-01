@@ -1,45 +1,53 @@
 # SparkNH Reader
 
-Reads [spark](https://spark.lucko.me) profiles of GT New Horizons servers and clients: a spark link, its code, or a
-`.sparkprofile`, `.sparkheap` or `.sparkhealth` file, as a short text report that people and LLMs can both read. It
-understands the extra data [SparkNH](https://github.com/GTNewHorizons/sparkNH) records, which the spark web viewer
+Reads [spark](https://spark.lucko.me) profiles of GT New Horizons servers and clients, in a desktop app or on the
+command line: a spark link, its code, or a `.sparkprofile`, `.sparkheap` or `.sparkhealth` file. It shows an
+overview with findings, call trees and tables, and writes a short text report that people and LLMs can both read.
+It also reads the extra data [SparkNH](https://github.com/GTNewHorizons/sparkNH) records, which the spark web viewer
 doesn't show.
 
-NH Workbench bundles it as its spark tool. This repo is the reader on its own: a desktop UI, and the reports on the
-command line.
+How to read what it shows: [docs/Spark-Profiles.md](docs/Spark-Profiles.md).
 
-## Use it
+## Install
 
-It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv` on Windows), which also fetches Python.
+It needs [uv](https://docs.astral.sh/uv/) (`winget install astral-sh.uv` on Windows, `brew install uv` on macOS),
+which also fetches Python.
 
-The desktop UI (downloads Qt, about 150 MB, the first time):
+The desktop app (downloads Qt, about 150 MB, the first time):
 
 ```
 uv tool install "sparknh-reader[desktop] @ git+https://github.com/GTNewHorizons/SparkNH-Reader"
 sparknh-reader-desktop
 ```
 
+At its first start it offers to add itself to the Start menu (Windows) or the app menu (Linux).
 `sparknh-reader-desktop LINK_OR_FILE` opens that profile straight away. On Linux, Qt needs `libxcb-cursor0`.
 
-At its first start the app offers to add itself to the Start menu (Windows) or the app menu (Linux); Settings ⚙
-can add or remove it later, and so can `sparknh-reader install-shortcut [--remove]`.
-
-The command line only, no install:
+The command line only, nothing to install:
 
 ```
 uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
 ```
 
-The commands: `summary`, `tree`, `callers`, `compare`, `install-skill` for coding agents, `update` and
-`install-shortcut`. `--help` after any of
-them lists the options. More in [docs/Spark-Profiles.md](docs/Spark-Profiles.md).
+## Commands
 
-### Desktop settings
+| Command | What it does |
+|---|---|
+| `summary SOURCE` | The report: setup, findings, worst minutes, entities, where the time goes; for a heap summary, what fills memory |
+| `tree SOURCE METHOD` | What a method calls, all its call sites merged |
+| `callers SOURCE METHOD` | Who calls a method |
+| `compare EARLIER LATER` | What grew between two heap summaries |
+| `install-skill` | The `spark-profile` skill for Claude Code, Codex and OpenCode |
+| `install-shortcut [--remove]` | The Start menu or app menu entry |
+| `update [--check]` | Install the newest version, or only say whether there is one |
 
-The ⚙ button next to Load sets the theme, the text size and the keys, and opens the settings and saved profiles
-folders. Changes apply at once. They're kept in `config.toml` in the user's config folder
-(`%LOCALAPPDATA%\sparknh-reader` on Windows, `~/.config/sparknh-reader` on Linux,
-`~/Library/Application Support/sparknh-reader` on macOS), which can also be edited by hand:
+`--help` after any command lists its options.
+
+## Settings and updates
+
+The ⚙ button next to Load sets the theme, the text size and the keys, and adds or removes the menu entry. Changes
+apply at once and are kept in `config.toml` in the user's config folder (`%LOCALAPPDATA%\sparknh-reader` on
+Windows, `~/.config/sparknh-reader` on Linux, `~/Library/Application Support/sparknh-reader` on macOS):
 
 ```toml
 theme = "nord"        # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"
@@ -49,17 +57,12 @@ check_updates = false # don't look for a newer version at start
 spark_callers = "k"   # an action id from src/sparknh_reader/keys.py -> its letter
 ```
 
-Downloaded profiles are kept in the cache folder next to it, and the app lists them.
+At start, at most once a day, the app looks for a newer version (on PyPI once it's published there, else in the
+GitHub releases) and offers it in a bar: What's new, Update, or Skip this version.
 
-### Updates
-
-At start, at most once a day, the app asks PyPI (once it's published there) or else the GitHub releases for a newer
-version, and offers it in a bar: What's new, Update, or Skip this version. Settings has "Check now".
-
-Update works when the reader was installed with `uv tool install`: the app closes, a small helper installs the new
-version the same way (keeping the desktop extra), and starts the app again. If that fails, the next start says so
-and shows uv's log. Any other install (a checkout, pip, uvx) shows the command to run instead. On the command line,
-`sparknh-reader update` does the same, and `sparknh-reader update --check` only says whether one is out.
+- **Update** works for a `uv tool install`: the app closes, installs the new version the same way, and starts
+  again. If that fails, the next start shows uv's log.
+- **Any other install** (a checkout, pip, uvx) shows the command to run instead.
 
 ## Development
 
@@ -69,10 +72,9 @@ uv run pytest
 uv run ruff check . && uv run ruff format --check .
 ```
 
-PyCharm run configurations are in `.run/`: Desktop UI, Summary (asks for a link or file) and Tests.
-
-`scripts/gen_mod_packages.py` regenerates the package → mod table from a pack's jars.
-`scripts/gen_icon.py` regenerates `icons/icon.ico` (the Windows shortcut's icon) from `icons/icon.svg`.
+- **PyCharm:** run configurations in `.run/`: Desktop UI, Summary (asks for a link or file) and Tests.
+- **`scripts/gen_mod_packages.py`:** regenerates the package → mod table from a pack's jars.
+- **`scripts/gen_icon.py`:** regenerates `icons/icon.ico`, the Windows shortcut's icon, from `icons/icon.svg`.
 
 ## Releasing
 
@@ -81,9 +83,10 @@ macOS.
 
 To release, push a tag named as the version, as GTNH mods do: `1.0.0`, or `1.1.0-pre` / `1.1.0rc1` for a
 prerelease. The tag must be a [PEP 440](https://peps.python.org/pep-0440/) version, so `-snapshot` doesn't work.
-`release-tags.yml` then builds the wheel with that version and attaches it to a GitHub release. The release notes
-come from `.changelogs/<tag>.md` when it exists, else GitHub generates them. The version in `pyproject.toml` only
-matters for builds between releases.
+
+- **What happens:** `release-tags.yml` builds the wheel with that version and attaches it to a GitHub release.
+- **Release notes:** from `.changelogs/<tag>.md` when it exists, else GitHub generates them.
+- **`pyproject.toml`:** its version only matters for builds between releases.
 
 Publishing to PyPI is ready but switched off until the repo variable `PUBLISH_PYPI` is `true`. That needs PyPI's
 trusted publishing set up first, for this repo, `release-tags.yml` and a `pypi` environment.

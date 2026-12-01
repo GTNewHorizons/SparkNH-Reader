@@ -1,4 +1,4 @@
-"""The spark window, opened by the standalone app's host. Ported from NH Workbench's GUI tests."""
+"""The spark window, opened by the standalone app's host."""
 
 import asyncio
 import os

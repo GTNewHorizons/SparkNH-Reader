@@ -1,7 +1,7 @@
-"""What the spark window needs of the app it runs in: NH Workbench's main window, or the standalone app.
+"""What the spark window needs of the app it runs in: the standalone app, or an app that bundles the reader.
 
 Optional: `open_settings(window)`. A host that has it gets a ⚙ button next to Load that calls it; after changing
-the theme or text size it calls `window.restyle()`. NH Workbench leaves it out: it has its own Settings.
+the theme or text size it calls `window.restyle()`. A host with settings of its own leaves it out.
 """
 
 import concurrent.futures
@@ -13,7 +13,7 @@ from PySide6.QtGui import QIcon
 
 class Host(Protocol):
     theme_name: str  # a theme name from qt.theme
-    title_suffix: str  # " - NH Workbench", or "" standalone
+    title_suffix: str  # " - SparkNH Reader" standalone, or the host app's name
     owns_updates: bool  # False: the host updates the package, so the window shows no update UI
 
     def submit(self, coro: Coroutine) -> concurrent.futures.Future:

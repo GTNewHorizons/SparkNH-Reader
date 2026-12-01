@@ -1,4 +1,4 @@
-"""The spark tool's rebindable keys. A host lists them with its own: NH Workbench in its Keys settings."""
+"""The spark tool's rebindable keys. An app that bundles the reader lists them with its own."""
 
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -19,7 +19,7 @@ class KeyAction:
 
 
 SCREEN = "spark"
-# The desktop window's text report and call tree use the first four, NH Workbench's terminal UI all.
+# The desktop window's text report and call tree use the first four; the rest are for a terminal UI.
 ACTIONS = [
     KeyAction("spark_calls", "spark: what the method calls", "t", screen=SCREEN),
     KeyAction("spark_callers", "spark: who calls the method", "c", screen=SCREEN),

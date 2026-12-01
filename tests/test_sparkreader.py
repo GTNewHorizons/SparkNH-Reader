@@ -11,7 +11,7 @@ import sparknh_reader
 from sparknh_reader.cli import app
 
 PACKAGE = Path(sparknh_reader.__file__).parent
-# Its base package: no Qt, so servers, agents and NH Workbench's terminal UI can use it.
+# Its base package: no Qt, so servers, agents and terminal UIs can use it.
 BASE_ALLOWED = set(sys.stdlib_module_names) | {"typer", "rich", "platformdirs"}
 QT_ALLOWED = BASE_ALLOWED | {"PySide6", "textual"}
 

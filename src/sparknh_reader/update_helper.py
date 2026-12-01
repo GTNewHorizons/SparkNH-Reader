@@ -55,8 +55,13 @@ def main(job_path: str) -> int:
     with open(job["result"], "w", encoding="utf-8") as f:
         json.dump({"code": code, "log": job["log"]}, f)
     if job.get("restart"):
+        import os
+
+        env = {**os.environ, **job.get("restart_env", {})}  # the windowless start on Windows: see shortcut.py
         try:
-            subprocess.Popen(job["restart"], close_fds=True, creationflags=flags, start_new_session=not WINDOWS)
+            subprocess.Popen(
+                job["restart"], close_fds=True, creationflags=flags, start_new_session=not WINDOWS, env=env
+            )
         except OSError:
             pass
     return code

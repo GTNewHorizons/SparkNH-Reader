@@ -207,8 +207,13 @@ def test_update_closes_the_app_and_hands_over_to_the_helper(window, monkeypatch)
     monkeypatch.setattr(update, "start_helper", lambda *a: started.append(a))
     monkeypatch.setattr(QApplication.instance(), "quit", lambda: quit_.append(1))
     win.banner.update_button.click()
-    command, restart, pid = started[0]
-    assert command[-1] == f"sparknh-reader[desktop] @ {NEW.wheel_url}" and restart == [str(exe)] and quit_
+    command, restart, pid, restart_env = started[0]
+    assert command[-1] == f"sparknh-reader[desktop] @ {NEW.wheel_url}" and quit_
+    if sys.platform == "win32":  # started again with no console window, not through the launcher exe
+        assert Path(restart[0]).name == "pythonw.exe" and restart[1:] == ["-m", "sparknh_reader.qt.app"]
+        assert restart_env == {"__PYVENV_LAUNCHER__": str(Path(sys.prefix) / "Scripts" / "pythonw.exe")}
+    else:
+        assert restart == [str(exe)] and restart_env == {}
 
 
 def test_a_failed_update_is_told_at_the_next_start(monkeypatch, tmp_path):

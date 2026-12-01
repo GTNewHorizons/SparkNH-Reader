@@ -1,4 +1,4 @@
-"""Updates for the reader when it runs on its own (NH Workbench updates it with itself).
+"""Updates for the reader when it runs on its own (an app that bundles it updates it with itself).
 
 The newest release comes from PyPI once the package is published there, else from the GitHub releases. A check runs
 at most once a day unless asked for, and remembers a version the user chose to skip.
@@ -10,6 +10,7 @@ a detached helper (update_helper.py, copied out of the environment first) that w
 """
 
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -228,8 +229,21 @@ def find_uv() -> str | None:
     return shutil.which("uv")
 
 
-def start_helper(command: list[str], restart: list[str] | None, wait_for: int) -> Path:
-    """Run the update once process `wait_for` (this one) has exited, then start `restart`. Returns the log path.
+def restart_command() -> tuple[list[str], dict[str, str]] | None:
+    """What starts the desktop app again after an update, with the extra environment it needs."""
+    from . import shortcut
+
+    if sys.platform == "win32" and (started := shortcut.windowless()) is not None:
+        return started  # not the sparknh-reader-desktop launcher: it opens a console window behind the app
+    exe = shortcut.desktop_exe()
+    return ([str(exe)], {}) if exe else None
+
+
+def start_helper(
+    command: list[str], restart: list[str] | None, wait_for: int, restart_env: dict[str, str] | None = None
+) -> Path:
+    """Run the update once process `wait_for` (this one) has exited, then start `restart` (with `restart_env` added
+    to its environment). Returns the log path.
 
     The helper is copied to the cache folder and run by the base Python, outside the environment it replaces."""
     folder = cache_dir()
@@ -237,8 +251,8 @@ def start_helper(command: list[str], restart: list[str] | None, wait_for: int) -
     script, job, log = folder / "update_helper.py", folder / "update-job.json", folder / "update.log"
     script.write_text(resources.files(__package__).joinpath("update_helper.py").read_text(encoding="utf-8"))
     job.write_text(
-        json.dumps({"pid": wait_for, "command": command, "restart": restart, "log": str(log),
-                    "result": str(folder / "update-result.json")}),
+        json.dumps({"pid": wait_for, "command": command, "restart": restart, "restart_env": restart_env or {},
+                    "log": str(log), "result": str(folder / "update-result.json")}),
         encoding="utf-8",
     )  # fmt: skip
     python = Path(getattr(sys, "_base_executable", sys.executable))
@@ -246,6 +260,9 @@ def start_helper(command: list[str], restart: list[str] | None, wait_for: int) -
         python = windowless
     options: dict = {"close_fds": True, "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL}
     options["stderr"] = subprocess.DEVNULL
+    # Started windowless from a shortcut, this app runs with the base Python told it is in the environment; the
+    # helper must not be, or it would run inside what it replaces.
+    options["env"] = {k: v for k, v in os.environ.items() if k != "__PYVENV_LAUNCHER__"}
     if sys.platform == "win32":
         flags = subprocess.DETACHED_PROCESS | subprocess.CREATE_NEW_PROCESS_GROUP | subprocess.CREATE_NO_WINDOW
         options["creationflags"] = flags

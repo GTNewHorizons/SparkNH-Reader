@@ -1,8 +1,7 @@
 """The desktop spark window: a spark profile as an overview, browsable tables and call trees, and the text report
 you copy for an LLM.
 
-The text report is the counterpart of NH Workbench's terminal UI screen, on the same spark module and report line
-parsing.
+The text report is the one `sparknh-reader summary` prints, read line by line with the same parsing.
 """
 
 import asyncio
@@ -333,7 +332,7 @@ class SparkWindow(QWidget):
         top.addWidget(self.source, 1)
         top.addWidget(load)
         self.settings_button: QToolButton | None = None
-        if callable(getattr(host, "open_settings", None)):  # the standalone app; NH Workbench has its own settings
+        if callable(getattr(host, "open_settings", None)):  # the standalone app; a host with its own settings has none
             self.settings_button = QToolButton()
             self.settings_button.setText("⚙")
             self.settings_button.setToolTip("Settings")

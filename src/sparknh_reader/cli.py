@@ -1,7 +1,7 @@
 """The spark reader's commands. `app` is `sparknh-reader`: the reports plus the standalone-only commands.
 
 The reports (summary, tree, callers, compare) are also one Typer app, `reports`, that a host mounts as it is, so
-the arguments stay the same everywhere: NH Workbench as `nh-workbench tools spark`.
+the arguments stay the same everywhere.
 """
 
 from collections.abc import Callable

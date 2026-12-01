@@ -5,20 +5,19 @@ description: Read a spark report of a Minecraft 1.7.10 / GT New Horizons server 
 
 # Reading spark profiles
 
-Run everything through the launcher in this skill's folder (it finds SparkNH Reader or NH Workbench on its own):
+Run everything through the launcher in this skill's folder (it finds SparkNH Reader on its own):
 
 ```
 uv run --no-project "<this skill's folder>/spark.py" summary https://spark.lucko.me/XXXXXXXXXX
 ```
 
-The arguments are those of `sparknh-reader` (the same as `nh-workbench tools spark`); `--help` after any
-command lists the options.
+The arguments are those of `sparknh-reader`; `--help` after any command lists the options.
 
 ## First use
 
 If the launcher prints a note that no local checkout is set, it is running the published version, which works.
-Ask the user once whether they have a SparkNH Reader or NH Workbench checkout to use instead (it may have newer
-changes); if they give a path, save it, and do not ask again in later conversations:
+Ask the user once whether they have a SparkNH Reader checkout to use instead (it may have newer changes); if they
+give a path, save it, and do not ask again in later conversations:
 
 ```
 uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to the checkout>"
