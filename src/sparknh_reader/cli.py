@@ -1,9 +1,11 @@
-"""The spark reader's commands: the reports (summary, tree, callers, compare) as one Typer app, `reports`.
+"""The spark reader's commands. `app` is `sparknh-reader`: the reports plus the standalone-only commands.
 
-A host mounts it as it is, so the arguments stay the same everywhere: NH Workbench as `nh-workbench tools spark`.
+The reports (summary, tree, callers, compare) are also one Typer app, `reports`, that a host mounts as it is, so
+the arguments stay the same everywhere: NH Workbench as `nh-workbench tools spark`.
 """
 
 from collections.abc import Callable
+from pathlib import Path
 from typing import Annotated
 
 import typer
@@ -12,6 +14,7 @@ from rich.console import Console
 from . import spark
 
 err = Console(stderr=True)
+out = Console()
 
 reports = typer.Typer(
     help="Read spark profiles (spark.lucko.me links) as short text reports, for people and LLMs.",
@@ -104,3 +107,45 @@ def spark_compare(
     a, a_name = _profile(before, refresh, spark.load_heap)
     b, b_name = _profile(after, refresh, spark.load_heap)
     _emit(lambda: spark.heap_compare(a, a_name, b, b_name, top))
+
+
+app = typer.Typer(
+    help="Read spark profiles (spark.lucko.me links) as short text reports, for people and LLMs.",
+    no_args_is_help=True,
+)
+app.registered_commands += reports.registered_commands  # the reports at the top level: sparknh-reader summary ...
+
+
+@app.command("install-skill")
+def install_skill(
+    agent: Annotated[
+        str | None,
+        typer.Option("--for", help="claude, codex, opencode or all; default: the agents found in your home folder."),
+    ] = None,
+    dest: Annotated[
+        Path | None, typer.Option("--dest", help="Skills folder to install into instead of the agent's own.")
+    ] = None,
+) -> None:
+    """Install the spark-profile skill for Claude Code, Codex and/or OpenCode, to read spark links with this tool."""
+    from . import skill_install as skill
+
+    if agent not in (None, "all", *skill.AGENTS):
+        err.print(f"[bold red]--for takes claude, codex, opencode or all, not {agent!r}")
+        raise typer.Exit(2)
+    agents = list(skill.AGENTS) if agent == "all" else [agent] if agent else skill.detected()
+    for name in agents[:1] if dest else agents:
+        try:
+            folder, checkout = skill.install(dest, name)
+        except OSError as e:
+            err.print(f"[bold red]Could not install the skill for {skill.AGENTS[name]}: {e}")
+            raise typer.Exit(1) from e
+        out.print(f"Installed the {skill.SKILL} skill for {skill.AGENTS[name]} in {folder}")
+        if not dest and skill.commands_dir(name) and (skill.commands_dir(name) / skill.COMMAND).is_file():
+            out.print("  and /spark, to call it on a link or file: /spark https://spark.lucko.me/...")
+    if checkout:
+        out.print(f"It runs this checkout: {checkout}")
+    elif (folder / "checkout.txt").is_file():
+        out.print("It keeps running the checkout chosen earlier.")
+    else:
+        out.print("It runs the published version until a checkout is set (the agent asks on first use).")
+    out.print("New sessions pick it up.")

@@ -3,8 +3,8 @@ import struct
 import pytest
 from typer.testing import CliRunner
 
-from nh_workbench.cli import app
-from nh_workbench.sparkreader import spark
+from sparknh_reader import spark
+from sparknh_reader.cli import app
 
 # --- a tiny protobuf writer for synthetic profiles ---
 
@@ -223,7 +223,7 @@ def test_cli_needs_no_checkouts(tmp_path):
     file = tmp_path / "lag.sparkprofile"
     file.write_bytes(profile_bytes())
     runner = CliRunner()
-    base = ["--root", str(tmp_path / "missing"), "tools", "spark"]
+    base: list[str] = []
     res = runner.invoke(app, [*base, "summary", str(file)])
     assert res.exit_code == 0, res.output
     assert res.output.startswith("# spark profile lag")
@@ -469,7 +469,7 @@ def test_cli_heap_summary_and_compare(tmp_path):
     profile = tmp_path / "lag.sparkprofile"
     profile.write_bytes(profile_bytes())
     runner = CliRunner()
-    base = ["--root", str(tmp_path / "missing"), "tools", "spark"]
+    base: list[str] = []
     res = runner.invoke(app, [*base, "summary", str(before)])
     assert res.exit_code == 0 and res.output.startswith("# spark heap summary before")
     res = runner.invoke(app, [*base, "compare", str(before), str(after)])

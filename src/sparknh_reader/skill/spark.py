@@ -1,11 +1,11 @@
 # /// script
 # requires-python = ">=3.12"
 # ///
-"""Run `nh-workbench tools spark ...` wherever NH Workbench lives. Used by the spark-profile Claude Code skill.
+"""Run the spark reader's commands wherever it lives. Used by the spark-profile skill for coding agents.
 
-Order: the checkout saved next to this file (--set-checkout PATH), else nh-workbench (or its old name gtnh-dev) on
-PATH, else the published version from GitHub through uvx. Standard library only, so `uv run --no-project spark.py`
-needs nothing else.
+Order: the checkout saved next to this file (--set-checkout PATH: SparkNH Reader, or NH Workbench which bundles it),
+else sparknh-reader or nh-workbench on PATH, else the published version through uvx. Standard library only, so
+`uv run --no-project spark.py` needs nothing else.
 """
 
 import shutil
@@ -14,13 +14,17 @@ import sys
 from pathlib import Path
 
 SAVED = Path(__file__).resolve().parent / "checkout.txt"
-PUBLISHED = "git+https://github.com/Algent/NH-Workbench"
-# Project name in pyproject.toml -> its command. gtnh-devenv-tools is the old name, for checkouts not updated yet.
-COMMANDS = {"nh-workbench": "nh-workbench", "gtnh-devenv-tools": "gtnh-dev"}
+PUBLISHED = "git+https://github.com/GTNewHorizons/SparkNH-Reader"  # TODO: the release wheel's URL from v1.0.0 on
+# Project name in pyproject.toml -> the command that runs the reports. gtnh-devenv-tools is NH Workbench's old name.
+COMMANDS = {
+    "sparknh-reader": ["sparknh-reader"],
+    "nh-workbench": ["nh-workbench", "tools", "spark"],
+    "gtnh-devenv-tools": ["gtnh-dev", "tools", "spark"],
+}
 
 
-def checkout_command(path: Path) -> str | None:
-    """The command of the NH Workbench checkout at path, None when it is not one."""
+def checkout_command(path: Path) -> list[str] | None:
+    """The command of the SparkNH Reader or NH Workbench checkout at path, None when it is not one."""
     try:
         text = (path / "pyproject.toml").read_text(encoding="utf-8")
     except OSError:
@@ -32,17 +36,17 @@ def command() -> list[str]:
     if SAVED.is_file():
         checkout = Path(SAVED.read_text(encoding="utf-8").strip())
         if cmd := checkout_command(checkout):
-            return ["uv", "run", "--quiet", "--project", str(checkout), cmd]
+            return ["uv", "run", "--quiet", "--project", str(checkout), *cmd]
         print(f"note: the saved checkout {checkout} is gone; set another with --set-checkout PATH", file=sys.stderr)
     for cmd in COMMANDS.values():
-        if shutil.which(cmd):
-            return [cmd]
+        if shutil.which(cmd[0]):
+            return cmd
     print(
-        "note: no local NH Workbench checkout set, using the published version from GitHub"
+        "note: no local checkout set, using the published version of SparkNH Reader"
         " (use a checkout with --set-checkout PATH)",
         file=sys.stderr,
     )
-    return ["uvx", "--quiet", "--from", PUBLISHED, "nh-workbench"]
+    return ["uvx", "--quiet", "--from", PUBLISHED, "sparknh-reader"]
 
 
 def main() -> int:
@@ -53,7 +57,9 @@ def main() -> int:
             return 2
         path = Path(args[1]).expanduser().resolve()
         if not checkout_command(path):
-            print(f"{path} is not an NH Workbench checkout (no matching pyproject.toml)", file=sys.stderr)
+            print(
+                f"{path} is not a SparkNH Reader or NH Workbench checkout (no matching pyproject.toml)", file=sys.stderr
+            )
             return 2
         SAVED.write_text(str(path), encoding="utf-8")
         print(f"saved: {path}")
@@ -62,7 +68,7 @@ def main() -> int:
         print(" ".join(command()))
         return 0
     try:
-        return subprocess.call([*command(), "tools", "spark", *args])
+        return subprocess.call([*command(), *args])
     except FileNotFoundError as e:
         print(f"cannot run {e.filename}: install uv (https://docs.astral.sh/uv/)", file=sys.stderr)
         return 127

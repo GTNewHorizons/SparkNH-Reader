@@ -5,8 +5,8 @@ from pathlib import Path
 
 from typer.testing import CliRunner
 
-from nh_workbench.cli import app
-from nh_workbench.sparkreader import skill_install as skill
+from sparknh_reader import skill_install as skill
+from sparknh_reader.cli import app
 
 REPO = Path(__file__).resolve().parents[1]
 
@@ -18,7 +18,7 @@ def launcher(folder: Path, *args: str, path: str | None = None) -> subprocess.Co
 
 
 def test_install_points_the_skill_at_this_checkout(tmp_path):
-    res = CliRunner().invoke(app, ["--root", str(tmp_path / "none"), "tools", "install-skill", "--dest", str(tmp_path)])
+    res = CliRunner().invoke(app, ["install-skill", "--dest", str(tmp_path)])
     assert res.exit_code == 0, res.output
     folder = tmp_path / "spark-profile"
     assert (folder / "SKILL.md").read_text(encoding="utf-8").startswith("---\nname: spark-profile\n")
@@ -26,7 +26,7 @@ def test_install_points_the_skill_at_this_checkout(tmp_path):
     assert f"runs this checkout: {REPO}" in res.output.replace("\n", "")
 
     which = launcher(folder, "--which").stdout.split()
-    assert which[:3] == ["uv", "run", "--quiet"] and which[-2:] == [str(REPO), "nh-workbench"]
+    assert which[:3] == ["uv", "run", "--quiet"] and which[-2:] == [str(REPO), "sparknh-reader"]
 
 
 def test_launcher_without_a_checkout(tmp_path, monkeypatch):
@@ -36,10 +36,10 @@ def test_launcher_without_a_checkout(tmp_path, monkeypatch):
 
     res = launcher(folder, "--which", path="")  # nothing on PATH: the published version
     assert res.stdout.split()[:4] == ["uvx", "--quiet", "--from", skill_published(folder)]
-    assert "no local NH Workbench checkout" in res.stderr
+    assert "no local checkout set" in res.stderr
 
     bad = launcher(folder, "--set-checkout", str(tmp_path))
-    assert bad.returncode == 2 and "not an NH Workbench checkout" in bad.stderr
+    assert bad.returncode == 2 and "not a SparkNH Reader or NH Workbench checkout" in bad.stderr
     good = launcher(folder, "--set-checkout", str(REPO))
     assert good.returncode == 0 and (folder / "checkout.txt").read_text(encoding="utf-8") == str(REPO)
 
@@ -63,7 +63,7 @@ def test_install_for_codex_and_claude(tmp_path, monkeypatch):
     assert skill.detected() == ["claude", "codex"]
 
     runner = CliRunner()
-    base = ["--root", str(tmp_path / "none"), "tools", "install-skill"]
+    base = ["install-skill"]
     res = runner.invoke(app, [*base, "--for", "codex"])
     assert res.exit_code == 0, res.output
     assert (tmp_path / ".agents" / "skills" / "spark-profile" / "SKILL.md").is_file()
@@ -81,7 +81,7 @@ def test_install_for_opencode(tmp_path, monkeypatch):
     monkeypatch.delenv("OPENCODE_CONFIG_DIR", raising=False)
     (tmp_path / ".config" / "opencode").mkdir(parents=True)
     assert skill.detected() == ["opencode"]
-    res = CliRunner().invoke(app, ["--root", str(tmp_path / "none"), "tools", "install-skill", "--for", "opencode"])
+    res = CliRunner().invoke(app, ["install-skill", "--for", "opencode"])
     assert res.exit_code == 0, res.output
     assert (tmp_path / ".config" / "opencode" / "skills" / "spark-profile" / "SKILL.md").is_file()
     command = tmp_path / ".config" / "opencode" / "commands" / "spark.md"  # /spark: OpenCode may not pick the skill up
@@ -97,7 +97,7 @@ def test_launcher_accepts_a_checkout_from_before_the_rename(tmp_path):
     old.mkdir()
     (old / "pyproject.toml").write_text('[project]\nname = "gtnh-devenv-tools"\n', encoding="utf-8")
     assert launcher(folder, "--set-checkout", str(old)).returncode == 0
-    assert launcher(folder, "--which").stdout.split()[-2:] == [str(old), "gtnh-dev"]
+    assert launcher(folder, "--which").stdout.split()[-4:] == [str(old), "gtnh-dev", "tools", "spark"]
 
 
 def test_refresh_updates_installed_skills_and_keeps_their_checkout(tmp_path, monkeypatch):
