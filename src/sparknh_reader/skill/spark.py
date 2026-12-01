@@ -57,9 +57,7 @@ def main() -> int:
             return 2
         path = Path(args[1]).expanduser().resolve()
         if not checkout_command(path):
-            print(
-                f"{path} is not a SparkNH Reader checkout (no matching pyproject.toml)", file=sys.stderr
-            )
+            print(f"{path} is not a SparkNH Reader checkout (no matching pyproject.toml)", file=sys.stderr)
             return 2
         SAVED.write_text(str(path), encoding="utf-8")
         print(f"saved: {path}")
