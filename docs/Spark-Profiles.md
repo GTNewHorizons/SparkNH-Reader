@@ -48,7 +48,8 @@ The letters are the defaults; Settings (⚙) changes them.
 ### Settings and updates
 
 The ⚙ button next to Load sets the theme, the text size and the keys, adds the app to the Start menu (Windows) or
-the app menu (Linux), and opens the settings and saved profiles folders. The app also looks for a newer version
+the app menu (Linux), installs or removes the skill for each coding agent, and opens the settings and saved
+profiles folders. The app also looks for a newer version
 at start, at most once a day, and offers it in a bar at the top; the README has the details.
 
 ## Command line
@@ -152,6 +153,9 @@ instead of opening the web viewer (a JavaScript page without the data).
 ```
 sparknh-reader install-skill    # for the agents found in your home folder; --for claude|codex|opencode|all
 ```
+
+Or in the desktop app: Settings (⚙), Coding agents. The app refreshes installed skills after each update, so
+their instructions match the version that runs them.
 
 It goes in `~/.claude/skills` (Claude Code), `~/.agents/skills` (Codex) or `~/.config/opencode/skills`
 (OpenCode). An agent does not always pick a skill up by itself, so Claude Code and OpenCode also get a `/spark`

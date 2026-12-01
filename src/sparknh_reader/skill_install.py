@@ -54,16 +54,18 @@ def _install_command(agent: str) -> Path | None:
     return path
 
 
+def found(agent: str) -> bool:
+    """Whether the agent looks installed for this user: its folder exists."""
+    if agent == "claude":
+        return bool(os.environ.get("CLAUDE_CONFIG_DIR")) or (_home() / ".claude").is_dir()
+    if agent == "codex":
+        return (_home() / ".codex").is_dir() or (_home() / ".agents").is_dir()
+    return bool(os.environ.get("OPENCODE_CONFIG_DIR")) or (_home() / ".config" / "opencode").is_dir()
+
+
 def detected() -> list[str]:
-    """The agents that look installed for this user (their folder exists); Claude Code when none does."""
-    found = []
-    if os.environ.get("CLAUDE_CONFIG_DIR") or (_home() / ".claude").is_dir():
-        found.append("claude")
-    if (_home() / ".codex").is_dir() or (_home() / ".agents").is_dir():
-        found.append("codex")
-    if os.environ.get("OPENCODE_CONFIG_DIR") or (_home() / ".config" / "opencode").is_dir():
-        found.append("opencode")
-    return found or ["claude"]
+    """The agents that look installed for this user; Claude Code when none does."""
+    return [agent for agent in AGENTS if found(agent)] or ["claude"]
 
 
 def agent_home(agent: str) -> Path:
@@ -106,6 +108,41 @@ def refresh_installed() -> list[str]:
                 done.append(agent)
             except OSError:
                 pass
+    return done
+
+
+def uninstall(agent: str) -> bool:
+    """Remove the skill from an agent, and its /spark command (not a spark.md of the user's own). False when it
+    wasn't installed."""
+    import shutil
+
+    if not installed(agent):
+        return False
+    shutil.rmtree(skills_dir(agent) / SKILL)
+    folder = commands_dir(agent)
+    command = folder / COMMAND if folder else None
+    try:
+        if command and command.is_file() and SKILL in command.read_text(encoding="utf-8", errors="replace"):
+            command.unlink()
+    except OSError:
+        pass
+    return True
+
+
+def refresh_if_updated(version: str, marker: Path) -> list[str]:
+    """Refresh the installed skills once per version of the reader: its instructions may have changed with it.
+    `marker` remembers the version they were last refreshed for."""
+    try:
+        if marker.read_text(encoding="utf-8") == version:
+            return []
+    except OSError:
+        pass
+    done = refresh_installed()
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text(version, encoding="utf-8")
+    except OSError:
+        pass
     return done
 
 

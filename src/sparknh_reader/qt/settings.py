@@ -38,7 +38,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import keys as spark_keys
-from .. import shortcut
+from .. import shortcut, skill_install
 from . import theme as themes
 
 # The keys the desktop window uses; the rest are for a terminal UI.
@@ -195,6 +195,28 @@ class SettingsDialog(QDialog):
             self.check_now.clicked.connect(check_now)
             row.addWidget(self.check_now)
 
+        agents = QGroupBox("Coding agents")
+        column = QVBoxLayout(agents)
+        intro = QLabel(
+            f"The {skill_install.SKILL} skill lets these agents read a spark link pasted in any project, with this "
+            "app's reports instead of the web page. Claude Code and OpenCode also get a /spark command."
+        )
+        intro.setWordWrap(True)  # above the form, not a row of it: a wrapped label spanning a row gets cut off
+        column.addWidget(intro)
+        form = QFormLayout()
+        column.addLayout(form)
+        self.agent_states: dict[str, QLabel] = {}
+        self.agent_buttons: dict[str, QPushButton] = {}
+        for agent, title in skill_install.AGENTS.items():
+            state, button = QLabel(), QPushButton()
+            button.clicked.connect(lambda _=False, agent=agent: self._toggle_skill(agent))
+            self.agent_states[agent], self.agent_buttons[agent] = state, button
+            line = QHBoxLayout()
+            line.addWidget(state, 1)
+            line.addWidget(button)
+            form.addRow(title, line)
+            self._show_skill(agent)
+
         about = QLabel(f'SparkNH Reader {version()} · <a href="{REPO}">{REPO.removeprefix("https://")}</a>')
         about.setOpenExternalLinks(True)
         about.setTextInteractionFlags(Qt.TextInteractionFlag.TextBrowserInteraction)
@@ -203,8 +225,31 @@ class SettingsDialog(QDialog):
         self.buttons.rejected.connect(self.reject)
 
         layout = QVBoxLayout(self)
-        for widget in (look, keys, updates, folders, about, self.buttons):
+        for widget in (look, keys, updates, agents, folders, about, self.buttons):
             layout.addWidget(widget)
+
+    def _show_skill(self, agent: str) -> None:
+        if skill_install.installed(agent):
+            state, action = "Installed", "Remove"
+        else:
+            state = "Not installed" if skill_install.found(agent) else "Not installed (not found on this computer)"
+            action = "Install"
+        self.agent_states[agent].setText(state)
+        self.agent_buttons[agent].setText(action)
+        self.agent_buttons[agent].setToolTip(str(skill_install.skills_dir(agent) / skill_install.SKILL))
+
+    def _toggle_skill(self, agent: str) -> None:
+        """Install or remove the skill at once: like the menu entry, not a setting that Save or Cancel applies to."""
+        try:
+            if skill_install.installed(agent):
+                skill_install.uninstall(agent)
+            else:
+                skill_install.install(agent=agent)
+        except OSError as e:
+            QMessageBox.warning(
+                self, self.windowTitle(), f"Could not change the skill for {skill_install.AGENTS[agent]}: {e}"
+            )
+        self._show_skill(agent)
 
     def _show_shortcut(self) -> None:
         there = shortcut.exists()

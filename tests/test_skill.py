@@ -123,3 +123,55 @@ def test_a_spark_command_of_the_users_own_is_kept(tmp_path, monkeypatch):
     mine.write_text("Light the campfire", encoding="utf-8")  # another /spark, not about this skill
     skill.install(agent="claude")
     assert mine.read_text(encoding="utf-8") == "Light the campfire"
+
+
+def test_uninstall_keeps_a_spark_command_of_the_users_own():
+    folder, _ = skill.install(agent="claude")
+    command = skill.commands_dir("claude") / skill.COMMAND
+    assert skill.installed("claude") and command.is_file()
+    assert skill.uninstall("claude") and not folder.exists() and not command.exists()
+    assert not skill.uninstall("claude")  # nothing left to remove
+    skill.install(agent="opencode")
+    mine = skill.commands_dir("opencode") / skill.COMMAND
+    mine.write_text("Light the campfire", encoding="utf-8")  # replaced by the user with their own /spark
+    assert skill.uninstall("opencode") and mine.read_text(encoding="utf-8") == "Light the campfire"
+
+
+def test_found_is_per_agent():
+    home = skill._home()
+    assert not any(skill.found(a) for a in skill.AGENTS) and skill.detected() == ["claude"]
+    (home / ".config" / "opencode").mkdir(parents=True)
+    assert skill.found("opencode") and skill.detected() == ["opencode"]
+
+
+def test_skills_are_refreshed_once_per_version(tmp_path):
+    folder, _ = skill.install(agent="claude")
+    marker = tmp_path / "skills-version"
+    (folder / "SKILL.md").write_text("old", encoding="utf-8")
+    assert skill.refresh_if_updated("1.0.0", marker) == ["claude"] and (folder / "SKILL.md").read_text() != "old"
+    (folder / "SKILL.md").write_text("old", encoding="utf-8")
+    assert skill.refresh_if_updated("1.0.0", marker) == [] and (folder / "SKILL.md").read_text() == "old"
+    assert skill.refresh_if_updated("1.1.0", marker) == ["claude"]
+
+
+def test_settings_install_and_remove_the_skill(tmp_path):
+    import os
+
+    import pytest
+
+    pytest.importorskip("PySide6", reason="the desktop UI is an optional extra: uv sync --extra desktop")
+    os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
+    from PySide6.QtWidgets import QApplication
+
+    from sparknh_reader.qt.settings import Settings, SettingsDialog
+
+    QApplication.instance() or QApplication([])
+    (skill._home() / ".codex").mkdir()
+    dialog = SettingsDialog(Settings(), tmp_path / "config.toml", tmp_path / "cache")
+    assert dialog.agent_states["codex"].text() == "Not installed"
+    assert "not found on this computer" in dialog.agent_states["claude"].text()
+    dialog.agent_buttons["codex"].click()
+    assert skill.installed("codex") and dialog.agent_states["codex"].text() == "Installed"
+    assert dialog.agent_buttons["codex"].text() == "Remove"
+    dialog.agent_buttons["codex"].click()
+    assert not skill.installed("codex") and dialog.agent_buttons["codex"].text() == "Install"

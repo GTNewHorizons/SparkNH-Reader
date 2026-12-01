@@ -1,4 +1,33 @@
+"""Keeps every test away from the user's real folders and from the network.
+
+The redirects hold for the whole session, not one test: the desktop app starts background work (refreshing the
+installed skills and the Start menu shortcut, checking for updates) that can finish after a test has ended, and it
+must still only find temporary folders then. Tests that patch one of these again get the session's value back.
+"""
+
 import pytest
+
+
+@pytest.fixture(scope="session", autouse=True)
+def isolated(tmp_path_factory):
+    import sparknh_reader
+    from sparknh_reader import shortcut, skill_install, update
+
+    patch = pytest.MonkeyPatch()
+    cache = tmp_path_factory.mktemp("cache")
+    menu = tmp_path_factory.mktemp("menu")
+    data = tmp_path_factory.mktemp("data") / "sparknh-reader"  # missing, as before the first menu entry is made
+    home = tmp_path_factory.mktemp("home")
+    patch.setattr(sparknh_reader, "_cache_dir", lambda: cache)  # saved profiles, update state
+    patch.setattr(update, "latest_release", lambda: None)  # never PyPI or GitHub
+    real_path = shortcut.path
+    patch.setattr(shortcut, "path", lambda base=None: real_path(base or menu))  # never the real Start/app menu
+    patch.setattr(shortcut, "_data_dir", lambda: data)
+    patch.setattr(skill_install, "_home", lambda: home)  # never the real ~/.claude, ~/.agents, ~/.config/opencode
+    for name in ("CLAUDE_CONFIG_DIR", "OPENCODE_CONFIG_DIR", "CODEX_HOME"):
+        patch.delenv(name, raising=False)
+    yield
+    patch.undo()
 
 
 @pytest.fixture(autouse=True)
@@ -10,23 +39,17 @@ def no_mcp_download(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.fixture(autouse=True)
-def own_cache_and_no_update_check(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
-    """Keep tests out of the real cache folder (saved profiles, update state), and off PyPI and GitHub."""
+def fresh_folders(monkeypatch: pytest.MonkeyPatch, tmp_path) -> None:
+    """Each test starts empty: no cache, menu entry or skills (all still temporary, see `isolated`)."""
     import sparknh_reader
-    from sparknh_reader import update
+    from sparknh_reader import shortcut, skill_install
 
-    cache = tmp_path_factory.mktemp("cache")
+    cache, menu, home = tmp_path / "cache", tmp_path / "menu", tmp_path / "home"
+    for folder in (cache, menu, home):
+        folder.mkdir()
+    data = tmp_path / "data" / "sparknh-reader"  # missing, as before the first menu entry is made
     monkeypatch.setattr(sparknh_reader, "_cache_dir", lambda: cache)
-    monkeypatch.setattr(update, "latest_release", lambda: None)
-
-
-@pytest.fixture(autouse=True)
-def own_menu_folder(monkeypatch: pytest.MonkeyPatch, tmp_path_factory) -> None:
-    """Menu entries go to a temporary folder, never the real Start menu or app menu."""
-    from sparknh_reader import shortcut
-
-    menu = tmp_path_factory.mktemp("menu")
-    data = tmp_path_factory.mktemp("data") / "sparknh-reader"  # missing, as before the first entry is made
     real_path = shortcut.path
     monkeypatch.setattr(shortcut, "path", lambda base=None: real_path(base or menu))
     monkeypatch.setattr(shortcut, "_data_dir", lambda: data)
+    monkeypatch.setattr(skill_install, "_home", lambda: home)

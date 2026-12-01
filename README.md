@@ -45,8 +45,8 @@ uvx --from git+https://github.com/GTNewHorizons/SparkNH-Reader sparknh-reader su
 
 ## Settings and updates
 
-The ⚙ button next to Load sets the theme, the text size and the keys, and adds or removes the menu entry. Changes
-apply at once and are kept in `config.toml` in the user's config folder (`%LOCALAPPDATA%\sparknh-reader` on
+The ⚙ button next to Load sets the theme, the text size and the keys, adds or removes the menu entry, and installs
+the skill for coding agents. Changes apply at once and are kept in `config.toml` in the user's config folder (`%LOCALAPPDATA%\sparknh-reader` on
 Windows, `~/.config/sparknh-reader` on Linux, `~/Library/Application Support/sparknh-reader` on macOS):
 
 ```toml

@@ -18,7 +18,7 @@ from PySide6.QtCore import QObject, Qt, QUrl, Signal
 from PySide6.QtGui import QDesktopServices, QIcon
 from PySide6.QtWidgets import QApplication, QDialog, QFrame, QHBoxLayout, QLabel, QMessageBox, QPushButton
 
-from .. import app_name, cache_dir, shortcut, update
+from .. import app_name, cache_dir, shortcut, skill_install, update
 from .. import keys as spark_keys
 from . import theme as themes
 from .asyncloop import AsyncLoop
@@ -246,11 +246,15 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
         window.load()
     if settings.check_updates:
         host.check_updates(window)
-    # An update may have moved the environment to another Python, which the Windows shortcut starts directly
-    refreshing = host.submit(asyncio.to_thread(shortcut.refresh))
-    refreshing.add_done_callback(
-        lambda f: f.cancelled() or not f.exception() or log.warning("shortcut: %s", f.exception())
-    )
+    # After an update: the Windows shortcut may start a Python that moved, installed skills may have older instructions
+    for name, work in (
+        ("shortcut", shortcut.refresh),
+        ("skills", lambda: skill_install.refresh_if_updated(update.current_version(), cache_dir() / "skills-version")),
+    ):
+        future = host.submit(asyncio.to_thread(work))
+        future.add_done_callback(
+            lambda f, name=name: f.cancelled() or not f.exception() or log.warning("%s: %s", name, f.exception())
+        )
     return host, window
 
 
