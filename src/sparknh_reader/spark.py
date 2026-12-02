@@ -140,7 +140,8 @@ class _Msg:
         return out
 
     def ints(self, n: int) -> list[int]:
-        return _varints(self.raw.get(n, ()))
+        """int32/int64 (and enums, bools): negative values come as 10-byte varints."""
+        return [v - (1 << 64) if v >= 1 << 63 else v for v in _varints(self.raw.get(n, ()))]
 
     def str_map(self, n: int) -> dict[str, str]:
         return {e.str(1): e.str(2) for e in self.msgs(n)}
@@ -286,6 +287,7 @@ class ChunkLoads:
     churning: int = 0  # how many chunks were; the busiest are in chunks
     worlds: dict[str, tuple[int, int]] = field(default_factory=dict)  # name -> (loads, unloads)
     chunks: list[ChurnChunk] = field(default_factory=list)  # most loads first
+    since: int = 0  # ms since the profile started where the counts begin: they start over every hour of a long profile
 
 
 @dataclass
@@ -306,6 +308,7 @@ class SlowTicks:
     slow_gc: float = 0  # ms of GC pauses in slow ticks
     buckets: list[tuple[float, int]] = field(default_factory=list)  # (from ms, slow ticks up to the next bound)
     listed: list[SlowTick] = field(default_factory=list)  # the slowest, in the order they ran
+    since: int = 0  # ms since the profile started where the counts begin: the oldest minute a long profile keeps
 
 
 @dataclass
@@ -571,6 +574,7 @@ def _chunk_loads(root: "_Msg") -> ChunkLoads | None:
         min_loads=cl.int(4) or 4,
         churning=cl.int(5),
         worlds={w.str(1): (w.int(3), w.int(4)) for w in worlds},
+        since=max(0, cl.int(9)),
     )
     for c in cl.msgs(8):
         world = worlds[c.int(1)].str(1) if c.int(1) < len(worlds) else "?"
@@ -583,7 +587,7 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
     if 1001 not in root.raw:
         return None
     st = root.msg(1001)
-    rows = zip(st.ints(8), st.floats(9), st.ints(10), strict=False)
+    rows = zip((max(0, s) for s in st.ints(8)), st.floats(9), st.ints(10), strict=False)
     return SlowTicks(
         threshold=st.double(1) or 50,
         ticks=st.int(2),
@@ -592,6 +596,7 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
         slow_gc=st.double(5),
         buckets=list(zip(st.doubles(6), st.ints(7), strict=False)),
         listed=[SlowTick(*row) for row in rows],
+        since=max(0, st.int(11)),
     )
 
 
@@ -1836,7 +1841,7 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
         if 0 < p.sparknh_data < 2 and not p.health and not p.client:
             return ["\n## Chunk loads: not recorded (SparkNH before data version 2)"]
         return []
-    lines = [f"\n## Chunk loads during the profile: {cl.loads} loads, {cl.unloads} unloads"]
+    lines = [f"\n## Chunk loads {kept_text(p, cl.since)}: {cl.loads} loads, {cl.unloads} unloads"]
     if cl.untracked:
         lines.append(f"{cl.untracked} loads not counted per chunk (too many chunks at once: world generation?)")
     if not cl.churning:
@@ -1866,7 +1871,14 @@ def window_at(p: Profile, start_ms: int) -> int:
 
 def slow_tick_when(p: Profile, t: SlowTick) -> str:
     wid = window_at(p, t.start)
-    return f"at {span_text(t.start)}" + (f" (window {wid})" if wid else "")
+    return f"at {span_text(t.start)}" + (f" (minute {wid})" if wid else "")
+
+
+def kept_text(p: Profile, since: int) -> str:
+    """ "during the profile", or "in the last 1h05m of the profile" for counts a long profile started over."""
+    if since <= 0 or not p.end or not p.start:
+        return "during the profile"
+    return f"in the last {span_text(p.end - p.start - since)} of the profile"
 
 
 def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
@@ -1878,9 +1890,10 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
         return []
     over = f"{st.threshold:g} ms or more"
     if not st.slow:
-        return [f"\n## Slow ticks: none of {st.ticks} ticks took {over}"]
+        return [f"\n## Slow ticks {kept_text(p, st.since)}: none of {st.ticks} ticks took {over}"]
     lines = [
-        f"\n## Slow ticks: {st.slow} of {st.ticks} ticks took {over} ({_pct(st.slow, st.ticks).strip()}),"
+        f"\n## Slow ticks {kept_text(p, st.since)}: {st.slow} of {st.ticks} ticks took {over}"
+        f" ({_pct(st.slow, st.ticks).strip()}),"
         f" {ms_text(st.slow_time)} in all"
     ]
     if st.slow_gc:
@@ -1893,7 +1906,7 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     if sizes:
         lines.append("By length: " + ", ".join(sizes))
     shown = sorted(st.listed, key=lambda t: -t.duration)[:slowest]
-    lines.append(f"The slowest {len(shown)} (the window id works with --window):")
+    lines.append(f"The slowest {len(shown)} (the minute works with --window):")
     for t in shown:
         gc = f"  GC {t.gc} ms" if t.gc else ""
         lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}")
@@ -2232,7 +2245,8 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
             f" they recur{how}"
         )
     elif slowest and slowest.mspt_max >= 1000:
-        warn.append(f"A tick took {ms_text(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
+        if not (p.slow_ticks and p.slow_ticks.listed):  # SparkNH's slow ticks name that tick themselves
+            warn.append(f"A tick took {ms_text(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
     elif p.mspt.get("max", 0) >= 1000:  # before the profile started, or in a minute not recorded on its own
         warn.append(f"A tick took {ms_text(p.mspt['max'])} in the last minute: the {game} froze")
     seconds = p.duration_ms / 1000

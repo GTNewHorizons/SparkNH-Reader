@@ -692,6 +692,8 @@ def test_chunk_loads():
 
     text = spark.summary(p, "abc", None, None)
     assert "## Chunk loads during the profile: 150 loads, 140 unloads" in text
+    rotated = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats() + num(9, 30_000)))
+    assert "## Chunk loads in the last 1m30s of the profile: 150 loads" in spark.summary(rotated, "abc")
     assert "3 chunks loaded 4 times or more" in text
     assert "   120  Overworld  x 56 z -24        PartStorageBus.onNeighborChanged (Applied Energistics 2) 90" in text
     assert "A chunk was loaded 120 times, Overworld x 56 z -24 by PartStorageBus.onNeighborChanged" in text
@@ -753,18 +755,33 @@ def test_slow_ticks():
     assert st.listed == [spark.SlowTick(10_000, 120, 0), spark.SlowTick(70_500, 1500, 900)]
 
     text = spark.summary(p, "abc", None, None)
-    assert "## Slow ticks: 40 of 2400 ticks took 50 ms or more (1.7%), 4.0 s in all" in text
+    assert "## Slow ticks during the profile: 40 of 2400 ticks took 50 ms or more (1.7%), 4.0 s in all" in text
     assert "GC paused the game for 900 ms of that (22.5%)" in text
     assert "By length: 50-100 ms: 30, 100-200 ms: 6, 200-500 ms: 2, 500-1000 ms: 1, 1000-5000 ms: 1" in text
-    assert "    1500 ms  at 1m10s (window 2)  GC 900 ms" in text and "     120 ms  at 10.0s (window 1)" in text
-    assert "1 tick(s) of 1.0 s or more, the longest 1500 ms at 1m10s (window 2), GC 900 ms of it" in text
+    assert "    1500 ms  at 1m10s (minute 2)  GC 900 ms" in text and "     120 ms  at 10.0s (minute 1)" in text
+    assert "1 tick(s) of 1.0 s or more, the longest 1500 ms at 1m10s (minute 2), GC 900 ms of it" in text
+    assert "## Slow ticks during the profile:" in text
     assert "GC pauses are" not in text
     gc_bound = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(slow_gc=2500))), "a")
     assert "GC pauses are 62.5% of the time in slow ticks (2.5 s)" in gc_bound
     calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(800, 0))), "a")
-    assert "tick(s) of 1.0 s" not in calm and "     800 ms  at 1m10s (window 2)" in calm
+    assert "tick(s) of 1.0 s" not in calm and "     800 ms  at 1m10s (minute 2)" in calm
+    later = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats() + num(11, 60_000)))
+    assert later.slow_ticks.since == 60_000
+    assert "## Slow ticks in the last 1m00s of the profile: 40 of 2400" in spark.summary(later, "a")
+    negative = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=ints(8, [-30]) + floats(9, [120]) + ints(10, [0])))
+    assert negative.slow_ticks.listed == [spark.SlowTick(0, 120, 0)]
     none = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + num(2, 2400)))
-    assert "## Slow ticks: none of 2400 ticks took 50 ms or more" in spark.summary(none, "abc")
+    assert "## Slow ticks during the profile: none of 2400 ticks took 50 ms or more" in spark.summary(none, "abc")
+
+
+def test_one_frozen_tick_one_warning():
+    frozen = gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats())
+    frozen = frozen.replace(window(101, START + 60_000, 70.0), window(101, START + 60_000, 1500.0))
+    text = spark.summary(spark.parse(frozen), "abc")
+    assert "1 tick(s) of 1.0 s or more" in text and "A tick took" not in text
+    without = gtnh_profile().replace(window(101, START + 60_000, 70.0), window(101, START + 60_000, 1500.0))
+    assert "A tick took 1.5 s" in spark.summary(spark.parse(without), "abc")
 
 
 def test_tile_entities_not_recorded():

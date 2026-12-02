@@ -269,7 +269,7 @@ def test_spark_forced_chunks_tab(open_window, monkeypatch):
         wait_for(lambda: sw.digest is not None)
         assert sw.tabs.isTabVisible(sw.tab_keys.index("forced"))
         assert "1200 chunks kept loaded by 3 chunk loading tickets" in sw.forced_summary.text()
-        assert "3 of them are listed" in sw.forced_summary.text()
+        assert "3 of them are listed" in sw.forced_summary.text() and sw.forced_list.proxy.rowCount() == 3
         assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "gregtech"
         assert sw.forced_list.proxy.rowCount() == 3
         sw.show_tab("forced")

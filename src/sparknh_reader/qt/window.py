@@ -644,7 +644,7 @@ class SparkWindow(QWidget):
             "tiles": profile and bool(self.profile.tiles and self.profile.tiles.total),
             "loads": profile and self.profile.chunk_loads is not None,
             "ticks": profile and self.profile.slow_ticks is not None,
-            "forced": profile and self.profile.forced is not None,
+            "forced": profile and bool(self.profile.forced and self.profile.forced.chunks),
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
@@ -1278,7 +1278,7 @@ class SparkWindow(QWidget):
 
     def _show_loads(self, p: spark.Profile) -> None:
         cl = p.chunk_loads or spark.ChunkLoads()
-        text = f"{cl.loads} chunk loads and {cl.unloads} unloads during the profile."
+        text = f"{cl.loads} chunk loads and {cl.unloads} unloads {spark.kept_text(p, cl.since)}."
         if cl.churning:
             text += f" {cl.churning} chunks were loaded {cl.min_loads} times or more; the busiest are listed."
         else:
@@ -1301,8 +1301,8 @@ class SparkWindow(QWidget):
     def _show_forced(self, p: spark.Profile) -> None:
         fc = p.forced or spark.ForcedChunks()
         text = f"{fc.chunks} chunks kept loaded by {fc.tickets} chunk loading tickets."
-        listed = sum(len(e.coords) for e in fc.entries)
-        if listed < sum(e.chunks for e in fc.entries):
+        listed = len(fc.by_chunk())
+        if listed < fc.chunks:
             text += f" {listed} of them are listed on the right (SparkNH's limit)."
         self.forced_summary.setText(text)
         top = max((e.chunks for e in fc.entries), default=1) or 1
@@ -1328,7 +1328,8 @@ class SparkWindow(QWidget):
     def _show_ticks(self, p: spark.Profile) -> None:
         st = p.slow_ticks or spark.SlowTicks()
         over = f"{st.threshold:g} ms or more"
-        text = f"{st.slow} of {st.ticks} ticks took {over}" if st.slow else f"No tick took {over}."
+        during = spark.kept_text(p, st.since)
+        text = f"{st.slow} of {st.ticks} ticks took {over} {during}" if st.slow else f"No tick took {over} {during}."
         if st.slow:
             text += f", {spark.ms_text(st.slow_time)} in all"
             text += f"; GC paused the game for {spark.ms_text(st.slow_gc)} of it." if st.slow_gc else "."
