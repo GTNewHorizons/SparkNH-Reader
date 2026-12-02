@@ -41,6 +41,8 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
    counts; only ticking ones cost time every tick. **Chunk loads** (SparkNH profiles) lists chunks loaded 4 times
    or more during the profile with the method that loaded them (sampled): a storage bus, barrel upgrade or cable
    reaching into unloaded chunks shows there, at hundreds of loads; players alone load a chunk a few times at most.
+   **Forced chunks** (SparkNH server reports) counts chunks kept loaded by chunk loaders, by mod and world; a busy
+   chunk marked "kept loaded by <mod>" ticks all the time, players nearby or not.
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
    profile missed, or memory that keeps growing, shows there. **Slow ticks** (SparkNH profiles) lists the slowest
    ticks with the minute they fell in (use it with `--window`) and the GC pause inside each: a long tick that is

@@ -14,6 +14,7 @@ from pathlib import Path
 from test_spark import (
     START,
     chunk_load_stats,
+    forced_stats,
     gtnh_profile,
     health_bytes,
     heap_bytes,
@@ -39,6 +40,7 @@ GETTERS = {  # _Msg getter -> (repeated field, kind of field)
     "msgs": (True, "message"),
     "doubles": (True, "double"),
     "floats": (True, "float"),
+    "sints": (True, "sint32"),
     "ints": (True, "int"),
     "strs": (True, "string"),
 }
@@ -192,6 +194,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
                     tiles=tile_stats(),
                     chunk_loads=chunk_load_stats(),
                     slow_ticks=slow_tick_stats(),
+                    forced=forced_stats(),
                 ),
             ),
             ("HealthData", spark.parse_health, health_bytes()),
@@ -208,6 +211,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         "TileEntityStatistics.Chunk",
         "ChunkLoadStatistics.Chunk",
         "SlowTickStatistics",
+        "ForcedChunkStatistics.Entry",
     ):
         assert msg in reached, f"the test uploads no longer reach {msg}"
     assert any(msg.startswith("Metrics.") or msg.endswith("MetricSeries") for msg in reached)

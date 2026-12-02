@@ -36,6 +36,10 @@ def doubles(field: int, values: list[float]) -> bytes:
     return blob(field, struct.pack(f"<{len(values)}d", *values))
 
 
+def sints(field: int, values: list[int]) -> bytes:
+    return blob(field, b"".join(varint((v << 1) ^ (v >> 63)) for v in values))
+
+
 def floats(field: int, values: list[float]) -> bytes:
     return blob(field, struct.pack(f"<{len(values)}f", *values))
 
@@ -583,13 +587,14 @@ def metrics_bytes(start: int, n: int, low_tps_at: int = -1, heap_to: int = 2 * 2
     return out + blob(9, series(start, [rolling(45.0, 80.0)] * n))
 
 
-def gtnh_meta(sparknh_data: int = 1, tiles: bytes = b"") -> tuple[bytes, bytes, bytes]:
+def gtnh_meta(sparknh_data: int = 1, tiles: bytes = b"", forced: bytes = b"") -> tuple[bytes, bytes, bytes]:
     """Platform, statistics and system as the GTNH build sends them: its version, ping and allocation rate."""
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
     platform += blob(8, "Forge (GTNH 2.8.0)") + blob(9, "1.0.3") + num(1000, sparknh_data)
     memory = blob(1, num(1, 3 * 2**30) + num(2, 6 * 2**30) + num(4, 8 * 2**30)) + blob(4, dbl(1, 400 * 2**20))
     stats = blob(1, memory) + blob(4, dbl(1, 19.9)) + blob(6, blob(1, rolling(52.0, 300.0))) + num(7, 2)
-    stats += blob(8, blob(1000, tiles)) if tiles else b""
+    world = (blob(1000, tiles) if tiles else b"") + (blob(1001, forced) if forced else b"")
+    stats += blob(8, world) if world else b""
     return platform, stats, blob(1, num(1, 8))
 
 
@@ -600,9 +605,9 @@ def mods(field: int) -> bytes:
 
 def gtnh_profile(
     mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"", chunk_loads: bytes = b"",
-    slow_ticks: bytes = b"",
+    slow_ticks: bytes = b"", forced: bytes = b"",
 ) -> bytes:  # fmt: skip
-    platform, stats, system = gtnh_meta(sparknh_data, tiles)
+    platform, stats, system = gtnh_meta(sparknh_data, tiles, forced)
     frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
     meta = num(2, START) + num(3, 10) + blob(7, platform) + blob(8, stats) + blob(9, system)
@@ -697,6 +702,42 @@ def test_chunk_loads():
     assert "No chunk was loaded 4 times or more." in spark.summary(quiet, "abc", None, None)
 
 
+def forced_stats(chunks: int = 1200) -> bytes:
+    """ForcedChunkStatistics as SparkNH 2 sends it: a GregTech loader on the pipe chunk, a player's in the Nether."""
+    gt = (
+        blob(1, "gregtech")
+        + blob(2, "Overworld")
+        + num(4, 2)
+        + num(5, chunks - 1)
+        + sints(8, [3, 0])
+        + sints(9, [-2, 0])
+    )
+    nether = blob(1, "ChickenChunks") + blob(2, "Nether") + num(3, -1) + num(4, 1) + num(5, 1) + num(6, 1)
+    return num(1, 3) + num(2, chunks) + blob(3, gt) + blob(3, nether + sints(8, [-5]) + sints(9, [7]))
+
+
+def test_forced_chunks():
+    p = spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats(), forced=forced_stats()))
+    fc = p.forced
+    assert (fc.tickets, fc.chunks, len(fc.entries)) == (3, 1200, 2)
+    assert fc.entries[0].coords == [(3, -2), (0, 0)] and fc.entries[1].coords == [(-5, 7)]
+    assert (fc.entries[1].dimension, fc.entries[1].player_tickets) == (-1, 1)
+
+    text = spark.summary(p, "abc", None, None)
+    assert "## Forced chunks: 1200 chunks kept loaded by 3 chunk loading tickets" in text
+    assert "  1199      2  gregtech       Overworld" in text
+    assert "     1      1  ChickenChunks  Nether (1 for players)" in text
+    assert "1200 chunks kept loaded by chunk loaders, most by gregtech (1199 in Overworld)" in text
+    assert (
+        "ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200) [kept loaded" in text
+    )
+    assert text.count("[kept loaded by gregtech]") == 2  # the finding and the busiest tile chunk
+    small = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, forced=forced_stats(10))), "abc")
+    assert "chunks kept loaded by chunk loaders" not in small and "## Forced chunks: 10 chunks" in small
+    none = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, forced=num(1, 0))), "abc")
+    assert "## Forced chunks: none" in none
+
+
 def slow_tick_stats(longest: float = 1500, gc: int = 900, slow_gc: float = 900) -> bytes:
     """SlowTickStatistics as SparkNH 2 sends it: 40 slow ticks, the two slowest listed."""
     out = dbl(1, 50) + num(2, 2400) + num(3, 40) + dbl(4, 4000) + dbl(5, slow_gc)
@@ -729,9 +770,10 @@ def test_slow_ticks():
 def test_tile_entities_not_recorded():
     old = spark.summary(spark.parse(gtnh_profile(sparknh_data=1)), "abc", None, None)
     assert "Tile entities by type: not recorded" in old and "Chunk loads: not recorded" in old
-    assert "Slow ticks: not recorded" in old
+    assert "Slow ticks: not recorded" in old and "Forced chunks: not recorded" in old
     upstream = spark.summary(spark.parse(profile_bytes()), "abc", None, None)
     assert "Tile entities" not in upstream and "Chunk loads" not in upstream and "Slow ticks" not in upstream
+    assert "Forced chunks" not in upstream
 
 
 def test_newer_sparknh_data_asks_for_an_update():

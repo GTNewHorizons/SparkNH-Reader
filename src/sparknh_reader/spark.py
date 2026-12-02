@@ -71,6 +71,19 @@ def _fields(buf: memoryview) -> Iterator[tuple[int, int, object]]:
         yield number, wire, value
 
 
+def _varints(values: Iterable[tuple[int, object]]) -> list[int]:
+    out: list[int] = []
+    for wire, value in values:
+        if wire == 2:  # packed
+            i = 0
+            while i < len(value):
+                v, i = _varint(value, i)
+                out.append(v)
+        else:
+            out.append(value)
+    return out
+
+
 class _Msg:
     """One decoded message: field number -> raw values, read through typed getters."""
 
@@ -113,6 +126,10 @@ class _Msg:
                 out.append(struct.unpack("<d", value)[0])
         return out
 
+    def sints(self, n: int) -> list[int]:
+        """sint32/sint64 (zigzag)."""
+        return [v >> 1 ^ -(v & 1) for v in _varints(self.raw.get(n, ()))]
+
     def floats(self, n: int) -> list[float]:
         out: list[float] = []
         for wire, value in self.raw.get(n, ()):
@@ -123,16 +140,7 @@ class _Msg:
         return out
 
     def ints(self, n: int) -> list[int]:
-        out: list[int] = []
-        for wire, value in self.raw.get(n, ()):
-            if wire == 2:  # packed
-                i = 0
-                while i < len(value):
-                    v, i = _varint(value, i)
-                    out.append(v)
-            else:
-                out.append(value)
-        return out
+        return _varints(self.raw.get(n, ()))
 
     def str_map(self, n: int) -> dict[str, str]:
         return {e.str(1): e.str(2) for e in self.msgs(n)}
@@ -229,6 +237,35 @@ class TileEntities:
 
 
 @dataclass
+class ForcedEntry:
+    mod: str  # the mod id the tickets were requested for
+    world: str
+    dimension: int
+    tickets: int
+    chunks: int
+    player_tickets: int  # requested for a player
+    entity_tickets: int  # attached to an entity
+    coords: list[tuple[int, int]]  # chunk coordinates; SparkNH lists 1024 at most across all entries
+
+
+@dataclass
+class ForcedChunks:
+    """SparkNH's forced chunks (data version 2): chunks kept loaded by Forge chunk loading tickets."""
+
+    tickets: int = 0
+    chunks: int = 0  # distinct, all worlds
+    entries: list[ForcedEntry] = field(default_factory=list)  # by mod and world, most chunks first
+
+    def by_chunk(self) -> dict[tuple[str, int, int], list[str]]:
+        """(world, chunk x, chunk z) -> the mods forcing it, for the listed coordinates."""
+        out: dict[tuple[str, int, int], list[str]] = {}
+        for e in self.entries:
+            for x, z in e.coords:
+                out.setdefault((e.world, x, z), []).append(e.mod)
+        return out
+
+
+@dataclass
 class ChurnChunk:
     world: str
     x: int  # chunk coordinates
@@ -322,6 +359,7 @@ class Profile:
     chunk_loads: ChunkLoads | None = None  # None: not recorded (not a SparkNH 2 server profile)
     slow_ticks: SlowTicks | None = None  # None: not recorded (not a SparkNH 2 profile)
     tiles: TileEntities | None = None  # None: not recorded (upstream spark, SparkNH before data version 2, a client)
+    forced: ForcedChunks | None = None  # None: not recorded (not a SparkNH 2 server report)
     cpu_model: str = ""
     cpu_threads: int = 0
     cpu_process: tuple[float, float] = (0, 0)  # 1m, 15m, as a fraction of all cores
@@ -455,6 +493,7 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
 
 
 CHURN_LOADS = 20  # a findings threshold: one chunk loaded this often in one profile
+FORCED_CHUNKS = 1000  # a findings threshold: chunks kept loaded by chunk loading tickets
 TICK_SPIKE_MS = 1000  # a findings threshold: a tick this long is a freeze players notice
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
 SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
@@ -505,6 +544,17 @@ def _tile_entities(world: "_Msg") -> TileEntities | None:
         chunk_names = [names[i] if i < len(names) else "?" for i in c.ints(6)]
         chunk_types = types(chunk_names, c.ints(7), c.ints(8))
         out.chunks.append(TileChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), chunk_types))
+    return out
+
+
+def _forced_chunks(world: "_Msg") -> ForcedChunks | None:
+    if 1001 not in world.raw:
+        return None
+    fc = world.msg(1001)
+    out = ForcedChunks(tickets=fc.int(1), chunks=fc.int(2))
+    for e in fc.msgs(3):
+        coords = list(zip(e.sints(8), e.sints(9), strict=False))
+        out.entries.append(ForcedEntry(e.str(1), e.str(2), e.int(3), e.int(4), e.int(5), e.int(6), e.int(7), coords))
     return out
 
 
@@ -581,6 +631,7 @@ def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sou
     p.entity_counts = _entity_counts(world.msgs(2))
     p.world_entities = {w.str(1): w.int(2) for w in world.msgs(3)}
     p.tiles = _tile_entities(world)
+    p.forced = _forced_chunks(world)
     p.chunks = [
         ChunkEntities(w.str(1), c.int(1), c.int(2), c.int(3), _entity_counts(c.msgs(4)))
         for w in world.msgs(3)
@@ -1668,9 +1719,11 @@ def entities(p: Profile, busiest: int = 5) -> list[str]:
     if chunks:
         lines.append("Busiest chunks (block coordinates of the chunk centre):")
         width = max(len(c.world) for c in chunks)
+        forced = forced_lookup(p)
         for c in chunks:
             where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
-            lines.append(f"{c.total:5}  {c.world:<{width}}  {where:<16}  {counts_text(c.counts, 4)}")
+            note = forced_note(forced, c.world, c.x, c.z)
+            lines.append(f"{c.total:5}  {c.world:<{width}}  {where:<16}  {counts_text(c.counts, 4)}{note}")
     return lines
 
 
@@ -1716,10 +1769,50 @@ def tile_entities(p: Profile, busiest: int = 5) -> list[str]:
     if chunks:
         lines.append("Busiest chunks (ticking/all, block coordinates of the chunk centre):")
         width = max(len(c.world) for c in chunks)
+        forced = forced_lookup(p)
         for c in chunks:
             where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
             most = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {tile_ratio_text(x)}" for x in c.types[:3])
-            lines.append(f"{tile_ratio_text(c):>11}  {c.world:<{width}}  {where:<16}  {most}")
+            note = forced_note(forced, c.world, c.x, c.z)
+            lines.append(f"{tile_ratio_text(c):>11}  {c.world:<{width}}  {where:<16}  {most}{note}")
+    return lines
+
+
+def forced_note(lookup: dict[tuple[str, int, int], list[str]], world: str, x: int, z: int) -> str:
+    """ " [kept loaded by gregtech]" for a chunk a chunk loading ticket forces, "" otherwise."""
+    mods = lookup.get((world, x, z))
+    return f" [kept loaded by {', '.join(dict.fromkeys(mods))}]" if mods else ""
+
+
+def forced_lookup(p: Profile) -> dict[tuple[str, int, int], list[str]]:
+    return p.forced.by_chunk() if p.forced else {}
+
+
+def forced_chunks(p: Profile, top: int = 8) -> list[str]:
+    """SparkNH's forced chunks: what chunk loading tickets keep loaded, by mod and world."""
+    fc = p.forced
+    if fc is None:
+        if 0 < p.sparknh_data < 2 and not p.client:
+            return ["\n## Forced chunks: not recorded (SparkNH before data version 2)"]
+        return []
+    if not fc.chunks:
+        return ["\n## Forced chunks: none (no chunk loading ticket holds a chunk)"]
+    lines = [
+        f"\n## Forced chunks: {fc.chunks} chunks kept loaded by {fc.tickets} chunk loading tickets",
+        "By mod and world (chunks, tickets):",
+    ]
+    shown = fc.entries[:top]
+    width = max(len(e.mod) for e in shown)
+    for e in shown:
+        kinds = []
+        if e.player_tickets:
+            kinds.append(f"{e.player_tickets} for players")
+        if e.entity_tickets:
+            kinds.append(f"{e.entity_tickets} on entities")
+        extra = f" ({', '.join(kinds)})" if kinds else ""
+        lines.append(f"{e.chunks:6}  {e.tickets:5}  {e.mod:<{width}}  {e.world}{extra}")
+    if len(fc.entries) > top:
+        lines.append(f"... and {len(fc.entries) - top} more")
     return lines
 
 
@@ -1754,11 +1847,11 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
         " block coordinates of the chunk centre, causes sampled:"
     )
     width = max(len(c.world) for c in cl.chunks[:busiest])
+    forced = forced_lookup(p)
     for c in cl.chunks[:busiest]:
         where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
-        lines.append(
-            f"{c.loads:6}  {c.world:<{width}}  {where:<16}  {causes_text(c, p.class_sources) or 'no cause sampled'}"
-        )
+        causes = causes_text(c, p.class_sources) or "no cause sampled"
+        lines.append(f"{c.loads:6}  {c.world:<{width}}  {where:<16}  {causes}{forced_note(forced, c.world, c.x, c.z)}")
     return lines
 
 
@@ -2242,7 +2335,15 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         c = dense
         most = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {x.ticking}" for x in c.types[:3])
         where = f"{c.world} x {c.x * 16 + 8} z {c.z * 16 + 8}"
-        warn.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most})")
+        note = forced_note(forced_lookup(p), c.world, c.x, c.z)
+        warn.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most}){note}")
+    fc = p.forced
+    if fc and fc.chunks >= FORCED_CHUNKS and fc.entries:
+        e = fc.entries[0]
+        warn.append(
+            f"{fc.chunks} chunks kept loaded by chunk loaders, most by {e.mod} ({e.chunks} in {e.world}):"
+            " they tick all the time, players nearby or not"
+        )
     return [Finding("warn", t) for t in warn] + [Finding("info", t) for t in info]
 
 
@@ -2260,12 +2361,12 @@ def summary(
     if p.health:
         hour = last_hour(p.metrics, 0, p.end, "the report", p.client, p.heap_max)
         found = findings_lines(findings(p, None))
-        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p) + chunk_loads(p))
+        lines = header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p) + forced_chunks(p)
+        return "\n".join(lines + chunk_loads(p))
     hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
     view = View(p, pick_thread(p, thread), windows)
     lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + slow_ticks(p) + hour + entities(p)
-    lines += tile_entities(p)
-    lines += chunk_loads(p)
+    lines += tile_entities(p) + forced_chunks(p) + chunk_loads(p)
     threads = busiest_threads(p)
     if len(threads) > 1:
         weights = [(t, sum(t.times)) for t in threads]

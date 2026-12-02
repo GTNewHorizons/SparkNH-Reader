@@ -77,6 +77,8 @@ HINTS = {
     " a chunk to copy a /tp command to it",
     "loads": "Chunks loaded over and over while the profile ran, with what loaded them (sampled)   right click or"
     " double click a chunk to copy a /tp command to it",
+    "forced": "Chunks kept loaded by chunk loaders (Forge chunk loading tickets), by mod and world   right click or"
+    " double click a chunk to copy a /tp command to it",
     "ticks": "The slowest ticks of the profile, with the time GC paused the game in each   double click: only that"
     " tick's minute in every tab",
     "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
@@ -376,6 +378,7 @@ class SparkWindow(QWidget):
         self._build_mods()
         self._build_entities()
         self._build_tiles()
+        self._build_forced()
         self._build_loads()
         self._build_ticks()
         self._build_heap()
@@ -540,6 +543,24 @@ class SparkWindow(QWidget):
         column.addWidget(self.load_chunks, 1)
         self._add_tab("loads", page, "Chunk loads")
 
+    def _build_forced(self) -> None:
+        self.forced_summary = QLabel()
+        self.forced_summary.setWordWrap(True)
+        self.forced_mods = Table(["Mod", "World", "Chunks", "Tickets", "For players", "On entities"], self.ink)
+        self.forced_list = Table(["World", "x", "z", "Kept loaded by"], self.ink)
+        self.forced_list.doubleClicked.connect(lambda index: self._copy_tp(self.forced_list.data_at()))
+        self.forced_list.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.forced_list))
+        split = QSplitter()
+        split.addWidget(self.forced_mods)
+        split.addWidget(self.forced_list)
+        split.setSizes([600, 600])
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.forced_summary)
+        column.addWidget(split, 1)
+        self._add_tab("forced", page, "Forced chunks")
+
     def _build_ticks(self) -> None:
         self.tick_summary = QLabel()
         self.tick_summary.setWordWrap(True)
@@ -623,6 +644,7 @@ class SparkWindow(QWidget):
             "tiles": profile and bool(self.profile.tiles and self.profile.tiles.total),
             "loads": profile and self.profile.chunk_loads is not None,
             "ticks": profile and self.profile.slow_ticks is not None,
+            "forced": profile and self.profile.forced is not None,
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
@@ -889,6 +911,7 @@ class SparkWindow(QWidget):
             self._show_mods(found)
         self._show_entities(p)
         self._show_tiles(p)
+        self._show_forced(p)
         self._show_loads(p)
         self._show_ticks(p)
 
@@ -1274,6 +1297,33 @@ class SparkWindow(QWidget):
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
             ])  # fmt: skip
         self.load_chunks.fill(rows, 0, stretch=5)
+
+    def _show_forced(self, p: spark.Profile) -> None:
+        fc = p.forced or spark.ForcedChunks()
+        text = f"{fc.chunks} chunks kept loaded by {fc.tickets} chunk loading tickets."
+        listed = sum(len(e.coords) for e in fc.entries)
+        if listed < sum(e.chunks for e in fc.entries):
+            text += f" {listed} of them are listed on the right (SparkNH's limit)."
+        self.forced_summary.setText(text)
+        top = max((e.chunks for e in fc.entries), default=1) or 1
+        self.forced_mods.fill(
+            [
+                [
+                    _item(e.mod), _item(e.world), _item(str(e.chunks), e.chunks, e.chunks / top),
+                    _item(str(e.tickets), e.tickets), _item(str(e.player_tickets), e.player_tickets),
+                    _item(str(e.entity_tickets), e.entity_tickets),
+                ]
+                for e in fc.entries
+            ],
+            2,
+        )  # fmt: skip
+        rows = []
+        for (world, cx, cz), mods in fc.by_chunk().items():
+            x, z = cx * 16 + 8, cz * 16 + 8
+            rows.append([
+                _item(world, data=(x, z)), _item(str(x), x), _item(str(z), z), _item(", ".join(dict.fromkeys(mods))),
+            ])  # fmt: skip
+        self.forced_list.fill(rows, 0, stretch=3)
 
     def _show_ticks(self, p: spark.Profile) -> None:
         st = p.slow_ticks or spark.SlowTicks()

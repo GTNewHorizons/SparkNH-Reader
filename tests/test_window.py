@@ -255,6 +255,29 @@ def test_spark_chunk_loads_tab(open_window, monkeypatch):
         sw.close()
 
 
+def test_spark_forced_chunks_tab(open_window, monkeypatch):
+    from test_spark import forced_stats, gtnh_profile
+
+    from sparknh_reader import spark
+
+    loaded = [(spark.parse(gtnh_profile(sparknh_data=2, forced=forced_stats())), "abc")]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        assert sw.tabs.isTabVisible(sw.tab_keys.index("forced"))
+        assert "1200 chunks kept loaded by 3 chunk loading tickets" in sw.forced_summary.text()
+        assert "3 of them are listed" in sw.forced_summary.text()
+        assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "gregtech"
+        assert sw.forced_list.proxy.rowCount() == 3
+        sw.show_tab("forced")
+        sw.grab()
+    finally:
+        sw.close()
+
+
 def test_spark_slow_ticks_tab(open_window, monkeypatch):
     from test_spark import gtnh_profile, slow_tick_stats
 
