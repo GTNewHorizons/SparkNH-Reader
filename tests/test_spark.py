@@ -68,8 +68,9 @@ def world_stats() -> bytes:
     return num(1, 17) + counts(2, {"Cow": 12, "Item": 3, player: 2}) + blob(3, overworld) + blob(3, nether)
 
 
-def heap_bytes(entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0) -> bytes:
+def heap_bytes(entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0, sparknh_data: int = 0) -> bytes:
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
+    platform += num(1000, sparknh_data) if sparknh_data else b""
     stats = blob(1, blob(1, num(1, 2_000_000_000) + num(2, 4_000_000_000))) + num(7, 3) + (num(3, up) if up else b"")
     meta = blob(1, num(1, 1) + blob(2, "SomePlayer")) + blob(2, platform) + blob(3, stats)
     meta += num(5, taken) if taken else b""
@@ -576,10 +577,10 @@ def metrics_bytes(start: int, n: int, low_tps_at: int = -1, heap_to: int = 2 * 2
     return out + blob(9, series(start, [rolling(45.0, 80.0)] * n))
 
 
-def gtnh_meta() -> tuple[bytes, bytes, bytes]:
+def gtnh_meta(sparknh_data: int = 1) -> tuple[bytes, bytes, bytes]:
     """Platform, statistics and system as the GTNH build sends them: its version, ping and allocation rate."""
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
-    platform += blob(9, "1.0.3")
+    platform += blob(9, "1.0.3") + num(1000, sparknh_data)
     memory = blob(1, num(1, 3 * 2**30) + num(2, 6 * 2**30) + num(4, 8 * 2**30)) + blob(4, dbl(1, 400 * 2**20))
     stats = blob(1, memory) + blob(4, dbl(1, 19.9)) + blob(6, blob(1, rolling(52.0, 300.0))) + num(7, 2)
     return platform, stats, blob(1, num(1, 8))
@@ -590,8 +591,8 @@ def mods(field: int) -> bytes:
     return out + blob(field, blob(1, "minecraft") + blob(2, blob(1, "Minecraft") + blob(2, "1.7.10") + num(5, 1)))
 
 
-def gtnh_profile(mode: int = 0, metrics: bytes = b"") -> bytes:
-    platform, stats, system = gtnh_meta()
+def gtnh_profile(mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1) -> bytes:
+    platform, stats, system = gtnh_meta(sparknh_data)
     frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
     meta = num(2, START) + num(3, 10) + blob(7, platform) + blob(8, stats) + blob(9, system)
@@ -606,8 +607,19 @@ def test_what_the_gtnh_build_adds():
     assert p.spark_version == "v1.0.3" and p.mods == {"gregtech": "5.09.55.36"}  # Minecraft is built in
     assert p.ping == 52 and p.allocation_rate == 400 * 2**20 and p.mode == "execution" and not p.metrics
     text = "\n".join(spark.header(p, "abc"))
-    assert "spark v1.0.3" in text and "median ping 52 ms" in text and "allocating 400 MiB/s" in text
-    assert "Mods reported: 1; GregTech 5.09.55.36" in text
+    assert "spark v1.0.3, SparkNH data 1" in text and "median ping 52 ms" in text and "allocating 400 MiB/s" in text
+    assert "Mods reported: 1; GregTech 5.09.55.36" in text and "update sparknh-reader" not in text
+
+
+def test_newer_sparknh_data_asks_for_an_update():
+    newer = spark.SPARKNH_DATA + 1
+    p = spark.parse(gtnh_profile(sparknh_data=newer))
+    assert p.sparknh_data == newer
+    note = f"Note: this report has SparkNH data version {newer}, this reader knows up to {spark.SPARKNH_DATA}"
+    assert spark.header(p, "abc")[1].startswith(note)
+    heap = spark.parse_heap(heap_bytes([("[B", 3, 300)], sparknh_data=newer))
+    assert heap.sparknh_data == newer and spark.heap_header(heap, "abc")[1].startswith(note)
+    assert spark.parse_heap(heap_bytes([("[B", 3, 300)])).sparknh_data == 0  # upstream spark
 
 
 def test_lock_profile():

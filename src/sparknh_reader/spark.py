@@ -202,6 +202,7 @@ class Profile:
     platform_version: str = ""
     minecraft: str = ""
     spark_version: str = ""  # "1.10.142", or "data format 2" from builds that only send that
+    sparknh_data: int = 0  # PlatformMetadata.sparknh_data_version: 0 for upstream spark and older SparkNH builds
     start: int = 0  # epoch ms
     end: int = 0
     interval_us: int = 0
@@ -285,6 +286,7 @@ class Heap:
     platform_version: str = ""
     minecraft: str = ""
     spark_version: str = ""
+    sparknh_data: int = 0
     heap_used: int = 0
     heap_total: int = 0
     heap_max: int = 0
@@ -364,6 +366,24 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
     return out
 
 
+SPARKNH_DATA = 1  # the newest PlatformMetadata.sparknh_data_version this reader understands
+
+
+def spark_text(p: "Profile | Heap") -> str:
+    """spark's version for headers, with SparkNH's data version when the report has one."""
+    nh = f"SparkNH data {p.sparknh_data}" if p.sparknh_data else ""
+    return ", ".join(t for t in (p.spark_version, nh) if t)
+
+
+def newer_data_note(p: "Profile | Heap") -> list[str]:
+    if p.sparknh_data <= SPARKNH_DATA:
+        return []
+    return [
+        f"Note: this report has SparkNH data version {p.sparknh_data}, this reader knows up to {SPARKNH_DATA}: "
+        "update sparknh-reader to see all of it"
+    ]
+
+
 def _version(platform: "_Msg") -> str:
     """spark's version; older builds only send the number of their data format."""
     version = platform.str(9)
@@ -379,6 +399,7 @@ def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sou
     cpu, java, osm = system.msg(1), system.msg(6), system.msg(5)
     p.platform, p.platform_version, p.minecraft = platform.str(2), platform.str(3), platform.str(4)
     p.spark_version = _version(platform)
+    p.sparknh_data = platform.int(1000)
     p.client = platform.int(1) == 1
     p.tps = (tps.double(1), tps.double(2), tps.double(3))
     p.mspt = {k: mspt.double(n) for k, n in (("mean", 1), ("max", 2), ("median", 4), ("p95", 5))}
@@ -522,6 +543,7 @@ def parse_heap(data: bytes) -> Heap:
         platform_version=platform.str(3),
         minecraft=platform.str(4),
         spark_version=_version(platform),
+        sparknh_data=platform.int(1000),
         heap_used=stats.msg(1).msg(1).int(1),
         heap_total=stats.msg(1).msg(1).int(2),
         heap_max=stats.msg(1).msg(1).int(4),
@@ -1138,8 +1160,9 @@ def header(p: Profile, name: str) -> list[str]:
     hybrid = hybrid_server(p)
     on = f" with {hybrid} (Bukkit on Forge)" if hybrid else ""
     kind = "health report" if p.health else "profile"
-    spark_version = f", spark {p.spark_version}" if p.spark_version else ""
+    spark_version = f", spark {spark_text(p)}" if spark_text(p) else ""
     lines = [f"# spark {kind} {name}: {p.platform} {p.platform_version}{on}{mc}{spark_version}"]
+    lines += newer_data_note(p)
     if p.health:
         taken = datetime.fromtimestamp(p.end / 1000, UTC).strftime("%Y-%m-%d %H:%M UTC") if p.end else "?"
         lines.append(f"Taken {taken}: statistics and the last hour's metrics, no call tree")
@@ -1956,8 +1979,9 @@ def heap_owner(cls: str) -> str:
 
 def heap_header(h: Heap, name: str, what: str = "heap summary") -> list[str]:
     mc = f", Minecraft {h.minecraft}" if h.minecraft else ""
-    spark_version = f", spark {h.spark_version}" if h.spark_version else ""
+    spark_version = f", spark {spark_text(h)}" if spark_text(h) else ""
     lines = [f"# spark {what} {name}: {h.platform} {h.platform_version}{mc}{spark_version}"]
+    lines += newer_data_note(h)
     memory = []
     if h.heap_total:
         heap = f"heap {bytes_text(h.heap_used)} used, {bytes_text(h.heap_total)} allocated"

@@ -1,7 +1,7 @@
 """spark.py reads upload fields by number: check every read against the schemas it has to understand.
 
 data/spark_proto/upstream: lucko/spark spark-common/src/main/proto/spark (8eef91a), what any spark build sends.
-data/spark_proto/sparknh: GTNewHorizons/sparkNH src/main/proto/spark (54192c8), whose extra fields are 1000 and up.
+data/spark_proto/sparknh: GTNewHorizons/sparkNH src/main/proto/spark (f08517e), whose extra fields are 1000 and up.
 Copy them again when either changes its schema; the test then names each read that no longer fits.
 """
 
@@ -186,8 +186,12 @@ def test_mismatches_are_reported():
         "PlatformMetadata field 2, read with _Msg.int: is string there (upstream schema)",
         "PlatformMetadata field 2, read with _Msg.int: is string there (SparkNH schema)",
     ]
+    assert problems({("PlatformMetadata", 1000, "int")}) == []
     assert problems({("PlatformMetadata", 1000, "str")}) == [
-        "PlatformMetadata field 1000, read with _Msg.str: is not in it (SparkNH schema)"
+        "PlatformMetadata field 1000, read with _Msg.str: is int32 there (SparkNH schema)"
+    ]
+    assert problems({("PlatformMetadata", 1001, "int")}) == [
+        "PlatformMetadata field 1001, read with _Msg.int: is not in it (SparkNH schema)"
     ]
 
 

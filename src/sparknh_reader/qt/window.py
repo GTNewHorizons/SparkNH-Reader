@@ -1101,8 +1101,9 @@ class SparkWindow(QWidget):
             rows.append(("Mode", f"{p.online_mode} (accounts {checked})"))
         if not p.health:
             rows.append(("Sampling", spark.sampling_text(p)))
-        if p.spark_version:
-            rows.append(("spark", p.spark_version))
+        if spark.spark_text(p):
+            rows.append(("spark", spark.spark_text(p)))
+        rows += [("Note", n.removeprefix("Note: ")) for n in spark.newer_data_note(p)]
         if p.vm_args:
             args = [a for a in p.vm_args.split() if not a.startswith(("--add-opens", "--add-exports"))]
             rows.append(("JVM args", " ".join(args)))
