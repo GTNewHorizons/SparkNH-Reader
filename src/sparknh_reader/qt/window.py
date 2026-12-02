@@ -75,6 +75,8 @@ HINTS = {
     "entities": "Right click or double click a chunk to copy a /tp command to it",
     "tiles": "Ticking: updated every tick. Only the busiest types and chunks are recorded   right click or double click"
     " a chunk to copy a /tp command to it",
+    "loads": "Chunks loaded over and over while the profile ran, with what loaded them (sampled)   right click or"
+    " double click a chunk to copy a /tp command to it",
     "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
     " in the per-mod totals",
     "report": "Enter, double click or {calls} on a method: what it calls   {callers}: who calls it   Enter on a minute:"
@@ -372,6 +374,7 @@ class SparkWindow(QWidget):
         self._build_mods()
         self._build_entities()
         self._build_tiles()
+        self._build_loads()
         self._build_heap()
         self._build_report()
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -521,6 +524,19 @@ class SparkWindow(QWidget):
         split.setSizes([500, 700])
         self._add_tab("tiles", split, "Tile entities")
 
+    def _build_loads(self) -> None:
+        self.load_summary = QLabel()
+        self.load_summary.setWordWrap(True)
+        self.load_chunks = Table(["Loads", "Unloads", "World", "x", "z", "Loaded by"], self.ink)
+        self.load_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.load_chunks.data_at()))
+        self.load_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.load_chunks))
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.load_summary)
+        column.addWidget(self.load_chunks, 1)
+        self._add_tab("loads", page, "Chunk loads")
+
     def _build_heap(self) -> None:
         self.heap_classes = Table(["Class", "Mod", "Objects", "Size"], self.ink)
         self.heap_mods = Table(["Mod", "Objects", "Size"], self.ink)
@@ -586,6 +602,7 @@ class SparkWindow(QWidget):
             "overview": profile, "calls": threads, "methods": threads, "mods": threads,
             "entities": profile and bool(self.profile.entities), "heap": heap, "report": profile or heap,
             "tiles": profile and bool(self.profile.tiles and self.profile.tiles.total),
+            "loads": profile and self.profile.chunk_loads is not None,
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
@@ -852,6 +869,7 @@ class SparkWindow(QWidget):
             self._show_mods(found)
         self._show_entities(p)
         self._show_tiles(p)
+        self._show_loads(p)
 
     def _minute_text(self) -> str:
         if not self.windows:
@@ -1213,6 +1231,28 @@ class SparkWindow(QWidget):
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(most),
             ])  # fmt: skip
         self.tile_chunks.fill(rows, 0, stretch=5)
+
+    def _show_loads(self, p: spark.Profile) -> None:
+        cl = p.chunk_loads or spark.ChunkLoads()
+        text = f"{cl.loads} chunk loads and {cl.unloads} unloads during the profile."
+        if cl.churning:
+            text += f" {cl.churning} chunks were loaded {cl.min_loads} times or more; the busiest are listed."
+        else:
+            text += f" No chunk was loaded {cl.min_loads} times or more."
+        if cl.untracked:
+            text += f" {cl.untracked} loads weren't counted per chunk (too many chunks at once)."
+        self.load_summary.setText(text)
+        top = max((c.loads for c in cl.chunks), default=1) or 1
+        rows = []
+        for c in cl.chunks:
+            x, z = c.x * 16 + 8, c.z * 16 + 8
+            causes = spark.causes_text(c, p.class_sources, 5) or "no cause sampled"
+            full = "\n".join(f"{n} {k}" for n, k in c.causes)
+            rows.append([
+                _item(str(c.loads), c.loads, c.loads / top, data=(x, z)), _item(str(c.unloads), c.unloads),
+                _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
+            ])  # fmt: skip
+        self.load_chunks.fill(rows, 0, stretch=5)
 
     def _pair(self) -> tuple[tuple[spark.Heap, str], tuple[spark.Heap, str]] | None:
         """The two summaries compared, earlier first; None when not comparing."""

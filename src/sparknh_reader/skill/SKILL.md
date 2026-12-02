@@ -38,7 +38,9 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
 6. **Entities** lists them by type, by world, and the busiest chunks with block coordinates: a mob farm or
    dropped items piling up shows there. **Tile entities** (SparkNH reports) does the same for ticking tile
    entities: GregTech machines and pipes by machine (`gregtech:<name>`), others by class and mod. "ticking/all"
-   counts; only ticking ones cost time every tick.
+   counts; only ticking ones cost time every tick. **Chunk loads** (SparkNH profiles) lists chunks loaded 4 times
+   or more during the profile with the method that loaded them (sampled): a storage bus, barrel upgrade or cable
+   reaching into unloaded chunks shows there, at hundreds of loads; players alone load a chunk a few times at most.
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
    profile missed, or memory that keeps growing, shows there.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.

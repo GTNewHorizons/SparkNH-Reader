@@ -594,7 +594,9 @@ def mods(field: int) -> bytes:
     return out + blob(field, blob(1, "minecraft") + blob(2, blob(1, "Minecraft") + blob(2, "1.7.10") + num(5, 1)))
 
 
-def gtnh_profile(mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"") -> bytes:
+def gtnh_profile(
+    mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"", chunk_loads: bytes = b""
+) -> bytes:
     platform, stats, system = gtnh_meta(sparknh_data, tiles)
     frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
@@ -602,7 +604,8 @@ def gtnh_profile(mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, til
     meta += num(11, START + 120_000) + mods(13) + num(15, mode) + num(16, 1)
     meta += blob(18, metrics) if metrics else b""
     windows = window(100, START, 60.0) + window(101, START + 60_000, 70.0)
-    return blob(1, meta) + blob(2, thread) + ints(6, [100, 101]) + windows
+    extras = blob(1000, chunk_loads) if chunk_loads else b""
+    return blob(1, meta) + blob(2, thread) + ints(6, [100, 101]) + windows + extras
 
 
 def test_what_the_gtnh_build_adds():
@@ -656,11 +659,43 @@ def test_tile_entities():
     assert "ticking tile entities in one chunk" not in calm
 
 
+def chunk_load_stats(loads: int = 120) -> bytes:
+    """ChunkLoadStatistics as SparkNH 2 sends it: one chunk loaded over and over, by an AE2 storage bus mostly."""
+    out = num(1, loads + 30) + num(2, loads + 20) + num(4, 4) + num(5, 3)
+    out += blob(6, blob(1, "Overworld") + num(3, loads + 25) + num(4, loads + 18))
+    out += blob(6, blob(1, "Nether") + num(2, -1))
+    out += blob(7, "appeng.parts.misc.PartStorageBus.onNeighborChanged") + blob(7, "(unknown)")
+    chunk = num(1, 0) + num(2, 3) + num(3, -2) + num(4, loads) + num(5, loads - 1) + ints(6, [0, 1]) + ints(7, [90, 9])
+    return out + blob(8, chunk) + blob(8, num(1, 1) + num(2, 7) + num(3, 7) + num(4, 5) + num(5, 5))
+
+
+def test_chunk_loads():
+    p = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats()))
+    cl = p.chunk_loads
+    assert (cl.loads, cl.unloads, cl.churning, cl.min_loads) == (150, 140, 3, 4)
+    assert cl.worlds == {"Overworld": (145, 138), "Nether": (0, 0)}
+    first = cl.chunks[0]
+    assert (first.world, first.x, first.z, first.loads) == ("Overworld", 3, -2, 120)
+    assert first.causes == [("appeng.parts.misc.PartStorageBus.onNeighborChanged", 90), ("(unknown)", 9)]
+    assert cl.chunks[1].world == "Nether" and cl.chunks[1].causes == []
+
+    text = spark.summary(p, "abc", None, None)
+    assert "## Chunk loads during the profile: 150 loads, 140 unloads" in text
+    assert "3 chunks loaded 4 times or more" in text
+    assert "   120  Overworld  x 56 z -24        PartStorageBus.onNeighborChanged (Applied Energistics 2) 90" in text
+    assert "A chunk was loaded 120 times, Overworld x 56 z -24 by PartStorageBus.onNeighborChanged" in text
+    assert "; 2 more chunks loaded 4+ times" in text and "x 120 z 120       no cause sampled" in text
+    calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats(10))), "abc", None, None)
+    assert "A chunk was loaded" not in calm
+    quiet = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=num(1, 50) + num(2, 40) + num(4, 4)))
+    assert "No chunk was loaded 4 times or more." in spark.summary(quiet, "abc", None, None)
+
+
 def test_tile_entities_not_recorded():
     old = spark.summary(spark.parse(gtnh_profile(sparknh_data=1)), "abc", None, None)
-    assert "Tile entities by type: not recorded" in old
+    assert "Tile entities by type: not recorded" in old and "Chunk loads: not recorded" in old
     upstream = spark.summary(spark.parse(profile_bytes()), "abc", None, None)
-    assert "Tile entities" not in upstream
+    assert "Tile entities" not in upstream and "Chunk loads" not in upstream
 
 
 def test_newer_sparknh_data_asks_for_an_update():

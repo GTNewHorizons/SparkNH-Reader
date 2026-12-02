@@ -11,7 +11,17 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
-from test_spark import START, gtnh_profile, health_bytes, heap_bytes, metrics_bytes, profile_bytes, str_map, tile_stats
+from test_spark import (
+    START,
+    chunk_load_stats,
+    gtnh_profile,
+    health_bytes,
+    heap_bytes,
+    metrics_bytes,
+    profile_bytes,
+    str_map,
+    tile_stats,
+)
 
 from sparknh_reader import spark
 
@@ -174,7 +184,9 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
             (
                 "SamplerData",
                 spark.parse,
-                gtnh_profile(metrics=metrics_bytes(START, 3), sparknh_data=2, tiles=tile_stats()),
+                gtnh_profile(
+                    metrics=metrics_bytes(START, 3), sparknh_data=2, tiles=tile_stats(), chunk_loads=chunk_load_stats()
+                ),
             ),
             ("HealthData", spark.parse_health, health_bytes()),
             ("HeapData", spark.parse_heap, heap_bytes([("[B", 3, 300)])),
@@ -188,6 +200,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         "HeapEntry",
         "HealthMetadata",
         "TileEntityStatistics.Chunk",
+        "ChunkLoadStatistics.Chunk",
     ):
         assert msg in reached, f"the test uploads no longer reach {msg}"
     assert any(msg.startswith("Metrics.") or msg.endswith("MetricSeries") for msg in reached)

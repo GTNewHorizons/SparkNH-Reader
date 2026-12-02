@@ -226,6 +226,31 @@ def test_spark_tile_entities_tab(open_window, monkeypatch):
         sw.load()
         wait_for(lambda: sw.digest is not None)
         assert not sw.tabs.isTabVisible(tab) and sw.tile_types.proxy.rowCount() == 0
+        assert not sw.tabs.isTabVisible(sw.tab_keys.index("loads"))
+    finally:
+        sw.close()
+
+
+def test_spark_chunk_loads_tab(open_window, monkeypatch):
+    from test_spark import chunk_load_stats, gtnh_profile
+
+    from sparknh_reader import spark
+
+    loaded = [(spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats())), "abc")]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        assert sw.tabs.isTabVisible(sw.tab_keys.index("loads"))
+        assert "3 chunks were loaded 4 times or more" in sw.load_summary.text()
+        assert sw.load_chunks.proxy.rowCount() == 2 and sw.load_chunks.proxy.index(0, 0).data() == "120"
+        assert "PartStorageBus.onNeighborChanged" in sw.load_chunks.proxy.index(0, 5).data()
+        sw._copy_tp(sw.load_chunks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
+        assert QApplication.clipboard().text() == "/tp 56 ~ -24"
+        sw.show_tab("loads")
+        sw.grab()
     finally:
         sw.close()
 

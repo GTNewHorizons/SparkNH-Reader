@@ -220,6 +220,29 @@ class TileEntities:
 
 
 @dataclass
+class ChurnChunk:
+    world: str
+    x: int  # chunk coordinates
+    z: int
+    loads: int
+    unloads: int
+    causes: list[tuple[str, int]]  # "class.method" that loaded it, sampled: not every load has one
+
+
+@dataclass
+class ChunkLoads:
+    """SparkNH's chunk load counts during a profile (data version 2): chunks loaded over and over."""
+
+    loads: int = 0
+    unloads: int = 0
+    untracked: int = 0  # loads not counted per chunk (SparkNH's limit of chunks tracked at once)
+    min_loads: int = 4  # a chunk loaded this often is churning
+    churning: int = 0  # how many chunks were; the busiest are in chunks
+    worlds: dict[str, tuple[int, int]] = field(default_factory=dict)  # name -> (loads, unloads)
+    chunks: list[ChurnChunk] = field(default_factory=list)  # most loads first
+
+
+@dataclass
 class Series:
     """One of spark's metrics, recorded every 10 s for up to the hour before the upload; oldest first."""
 
@@ -267,6 +290,7 @@ class Profile:
     entity_counts: dict[str, int] = field(default_factory=dict)
     world_entities: dict[str, int] = field(default_factory=dict)
     chunks: list[ChunkEntities] = field(default_factory=list)
+    chunk_loads: ChunkLoads | None = None  # None: not recorded (not a SparkNH 2 server profile)
     tiles: TileEntities | None = None  # None: not recorded (upstream spark, SparkNH before data version 2, a client)
     cpu_model: str = ""
     cpu_threads: int = 0
@@ -400,6 +424,7 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
     return out
 
 
+CHURN_LOADS = 20  # a findings threshold: one chunk loaded this often in one profile
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
 SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
@@ -449,6 +474,27 @@ def _tile_entities(world: "_Msg") -> TileEntities | None:
         chunk_names = [names[i] if i < len(names) else "?" for i in c.ints(6)]
         chunk_types = types(chunk_names, c.ints(7), c.ints(8))
         out.chunks.append(TileChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), chunk_types))
+    return out
+
+
+def _chunk_loads(root: "_Msg") -> ChunkLoads | None:
+    if 1000 not in root.raw:
+        return None
+    cl = root.msg(1000)
+    causes = cl.strs(7)
+    worlds = cl.msgs(6)
+    out = ChunkLoads(
+        loads=cl.int(1),
+        unloads=cl.int(2),
+        untracked=cl.int(3),
+        min_loads=cl.int(4) or 4,
+        churning=cl.int(5),
+        worlds={w.str(1): (w.int(3), w.int(4)) for w in worlds},
+    )
+    for c in cl.msgs(8):
+        world = worlds[c.int(1)].str(1) if c.int(1) < len(worlds) else "?"
+        named = [(causes[i] if i < len(causes) else "?", n) for i, n in zip(c.ints(6), c.ints(7), strict=False)]
+        out.chunks.append(ChurnChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), named))
     return out
 
 
@@ -547,6 +593,7 @@ def parse(data: bytes) -> Profile:
     stats_by_id = root.msg_map(7, int_keys=True)
     # spark numbers the minutes since 1970; 1, 2, 3... read better and work the same with --window.
     p.windows = [_window(i, stats_by_id.get(wid) or _Msg(b"")) for i, wid in enumerate(root.ints(6), 1)]
+    p.chunk_loads = _chunk_loads(root)
     return p
 
 
@@ -1628,6 +1675,45 @@ def tile_entities(p: Profile, busiest: int = 5) -> list[str]:
     return lines
 
 
+def load_cause_text(cause: str, sources: dict[str, str] | None = None) -> str:
+    """ "PartStorageBus.onNeighborChanged (appliedenergistics2)" for a "class.method" cause."""
+    if cause.startswith("("):
+        return cause
+    cls, _, method = cause.rpartition(".")
+    owner = package_of(cls, sources).replace(" (package)", "?")
+    return f"{cls.rpartition('.')[2]}.{method} ({owner})"
+
+
+def causes_text(c: ChurnChunk, sources: dict[str, str] | None, n: int = 3) -> str:
+    return ", ".join(f"{load_cause_text(cause, sources)} {k}" for cause, k in c.causes[:n])
+
+
+def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
+    """SparkNH's chunk load counts: chunks loaded over and over, and what loaded them."""
+    cl = p.chunk_loads
+    if cl is None:
+        if 0 < p.sparknh_data < 2 and not p.health and not p.client:
+            return ["\n## Chunk loads: not recorded (SparkNH before data version 2)"]
+        return []
+    lines = [f"\n## Chunk loads during the profile: {cl.loads} loads, {cl.unloads} unloads"]
+    if cl.untracked:
+        lines.append(f"{cl.untracked} loads not counted per chunk (too many chunks at once: world generation?)")
+    if not cl.churning:
+        lines.append(f"No chunk was loaded {cl.min_loads} times or more.")
+        return lines
+    lines.append(
+        f"{cl.churning} chunks loaded {cl.min_loads} times or more (something keeps loading them; players rarely do),"
+        " block coordinates of the chunk centre, causes sampled:"
+    )
+    width = max(len(c.world) for c in cl.chunks[:busiest])
+    for c in cl.chunks[:busiest]:
+        where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
+        lines.append(
+            f"{c.loads:6}  {c.world:<{width}}  {where:<16}  {causes_text(c, p.class_sources) or 'no cause sampled'}"
+        )
+    return lines
+
+
 def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool = False) -> list[str]:
     """The merged tree, branches under min_pct of the thread left out.
 
@@ -2035,6 +2121,13 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         )
     if p.entity_counts.get("Item", 0) >= 500:
         warn.append(f"{p.entity_counts['Item']} dropped items on the ground")
+    churn = p.chunk_loads.chunks[0] if p.chunk_loads and p.chunk_loads.chunks else None
+    if churn and churn.loads >= CHURN_LOADS:
+        where = f"{churn.world} x {churn.x * 16 + 8} z {churn.z * 16 + 8}"
+        by = f" by {causes_text(churn, p.class_sources, 2)}" if churn.causes else ""
+        more = p.chunk_loads.churning - 1
+        others = f"; {more} more chunks loaded {p.chunk_loads.min_loads}+ times" if more else ""
+        warn.append(f"A chunk was loaded {churn.loads} times, {where}{by}{others}")
     dense = max(p.tiles.chunks if p.tiles else [], key=lambda c: c.ticking, default=None)
     if dense and dense.ticking >= TICKING_TILES_IN_A_CHUNK:
         c = dense
@@ -2058,10 +2151,11 @@ def summary(
     if p.health:
         hour = last_hour(p.metrics, 0, p.end, "the report", p.client, p.heap_max)
         found = findings_lines(findings(p, None))
-        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p))
+        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p) + chunk_loads(p))
     hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
     view = View(p, pick_thread(p, thread), windows)
     lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + hour + entities(p) + tile_entities(p)
+    lines += chunk_loads(p)
     threads = busiest_threads(p)
     if len(threads) > 1:
         weights = [(t, sum(t.times)) for t in threads]
