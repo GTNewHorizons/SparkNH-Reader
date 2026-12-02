@@ -68,8 +68,10 @@ def world_stats() -> bytes:
     return num(1, 17) + counts(2, {"Cow": 12, "Item": 3, player: 2}) + blob(3, overworld) + blob(3, nether)
 
 
-def heap_bytes(entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0, sparknh_data: int = 0) -> bytes:
-    platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
+def heap_bytes(
+    entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0, sparknh_data: int = 0, brand: str = "Forge"
+) -> bytes:
+    platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2) + blob(8, brand)
     platform += num(1000, sparknh_data) if sparknh_data else b""
     stats = blob(1, blob(1, num(1, 2_000_000_000) + num(2, 4_000_000_000))) + num(7, 3) + (num(3, up) if up else b"")
     meta = blob(1, num(1, 1) + blob(2, "SomePlayer")) + blob(2, platform) + blob(3, stats)
@@ -580,7 +582,7 @@ def metrics_bytes(start: int, n: int, low_tps_at: int = -1, heap_to: int = 2 * 2
 def gtnh_meta(sparknh_data: int = 1) -> tuple[bytes, bytes, bytes]:
     """Platform, statistics and system as the GTNH build sends them: its version, ping and allocation rate."""
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
-    platform += blob(9, "1.0.3") + num(1000, sparknh_data)
+    platform += blob(8, "Forge (GTNH 2.8.0)") + blob(9, "1.0.3") + num(1000, sparknh_data)
     memory = blob(1, num(1, 3 * 2**30) + num(2, 6 * 2**30) + num(4, 8 * 2**30)) + blob(4, dbl(1, 400 * 2**20))
     stats = blob(1, memory) + blob(4, dbl(1, 19.9)) + blob(6, blob(1, rolling(52.0, 300.0))) + num(7, 2)
     return platform, stats, blob(1, num(1, 8))
@@ -607,8 +609,17 @@ def test_what_the_gtnh_build_adds():
     assert p.spark_version == "v1.0.3" and p.mods == {"gregtech": "5.09.55.36"}  # Minecraft is built in
     assert p.ping == 52 and p.allocation_rate == 400 * 2**20 and p.mode == "execution" and not p.metrics
     text = "\n".join(spark.header(p, "abc"))
+    assert p.pack == "2.8.0" and "10.13.4.1614, GTNH 2.8.0, Minecraft 1.7.10" in text
     assert "spark v1.0.3, SparkNH data 1" in text and "median ping 52 ms" in text and "allocating 400 MiB/s" in text
     assert "Mods reported: 1; GregTech 5.09.55.36" in text and "update sparknh-reader" not in text
+
+
+def test_pack_version_from_the_brand():
+    daily = "2.10.x (Daily 123) - 2026-11-20"
+    heap = spark.parse_heap(heap_bytes([("[B", 3, 300)], brand=f"Forge (GTNH {daily})"))
+    assert heap.pack == daily and f"10.13.4.1614, GTNH {daily}, Minecraft" in spark.heap_header(heap, "abc")[0]
+    assert spark.parse_heap(heap_bytes([("[B", 3, 300)])).pack == ""  # no NH Coremod, or upstream spark
+    assert spark.parse_heap(heap_bytes([("[B", 3, 300)], brand="Forge (GTNH )")).pack == ""
 
 
 def test_newer_sparknh_data_asks_for_an_update():
@@ -679,7 +690,7 @@ def test_health_report(tmp_path):
     p = spark.parse_upload(health_bytes())
     assert isinstance(p, spark.Profile) and p.health and not p.threads and [w.id for w in p.windows] == [1, 2]
     text = spark.summary(p, "abc")
-    assert text.startswith("# spark health report abc: Forge 10.13.4.1614, Minecraft 1.7.10, spark v1.0.3")
+    assert text.startswith("# spark health report abc: Forge 10.13.4.1614, GTNH 2.8.0, Minecraft 1.7.10, spark v1.0.3")
     assert "statistics and the last hour's metrics, no call tree" in text and "## Worst minutes" in text
     assert "TPS fell to 12.0 33m20s before the report" in text and "lowest 12.0 33m20s before the report" in text
     file = tmp_path / "abc.sparkhealth"

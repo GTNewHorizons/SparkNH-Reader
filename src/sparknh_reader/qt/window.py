@@ -863,7 +863,8 @@ class SparkWindow(QWidget):
         elif p.lock:
             lock = "lock waits: how long threads waited to get a lock, not CPU time"
             mode = f"{mode}; {lock}" if mode else lock
-        parts = [self.name_, f"{p.platform} {p.platform_version}".strip(), mc, recorded, mode]
+        pack = f"GTNH {p.pack}" if p.pack else ""
+        parts = [self.name_, f"{p.platform} {p.platform_version}".strip(), pack, mc, recorded, mode]
         parts += spark.key_mods(p)
         if p.comment:
             parts.append(f"comment: {p.comment}")
