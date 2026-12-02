@@ -255,6 +255,30 @@ def test_spark_chunk_loads_tab(open_window, monkeypatch):
         sw.close()
 
 
+def test_spark_slow_ticks_tab(open_window, monkeypatch):
+    from test_spark import gtnh_profile, slow_tick_stats
+
+    from sparknh_reader import spark
+
+    loaded = [(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats())), "abc")]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        assert sw.tabs.isTabVisible(sw.tab_keys.index("ticks"))
+        assert "40 of 2400 ticks took 50 ms or more" in sw.tick_summary.text()
+        assert sw.slow_ticks.proxy.rowCount() == 2 and sw.slow_ticks.proxy.index(0, 0).data() == "1500"
+        assert sw.slow_ticks.proxy.index(0, 3).data() == "900"
+        sw.show_tab("ticks")
+        sw.grab()
+        sw._tick_minute(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
+        assert sw.windows == [2]
+    finally:
+        sw.close()
+
+
 def test_spark_lists_profiles_saved_since_it_was_opened(open_window, monkeypatch):
     from pathlib import Path
 

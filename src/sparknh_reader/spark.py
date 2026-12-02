@@ -113,6 +113,15 @@ class _Msg:
                 out.append(struct.unpack("<d", value)[0])
         return out
 
+    def floats(self, n: int) -> list[float]:
+        out: list[float] = []
+        for wire, value in self.raw.get(n, ()):
+            if wire == 2:  # packed
+                out += struct.unpack(f"<{len(value) // 4}f", value)
+            else:
+                out.append(struct.unpack("<f", value)[0])
+        return out
+
     def ints(self, n: int) -> list[int]:
         out: list[int] = []
         for wire, value in self.raw.get(n, ()):
@@ -243,6 +252,26 @@ class ChunkLoads:
 
 
 @dataclass
+class SlowTick:
+    start: int  # ms since the profile started
+    duration: float  # ms
+    gc: int  # ms of GC pauses during the tick (collectors that stop the game; ZGC/Shenandoah cycles not counted)
+
+
+@dataclass
+class SlowTicks:
+    """SparkNH's slow ticks during a profile (data version 2): the slowest ticks over a threshold, with GC pauses."""
+
+    threshold: float = 50  # ms
+    ticks: int = 0  # all ticks
+    slow: int = 0  # all ticks of threshold ms or more
+    slow_time: float = 0  # ms
+    slow_gc: float = 0  # ms of GC pauses in slow ticks
+    buckets: list[tuple[float, int]] = field(default_factory=list)  # (from ms, slow ticks up to the next bound)
+    listed: list[SlowTick] = field(default_factory=list)  # the slowest, in the order they ran
+
+
+@dataclass
 class Series:
     """One of spark's metrics, recorded every 10 s for up to the hour before the upload; oldest first."""
 
@@ -291,6 +320,7 @@ class Profile:
     world_entities: dict[str, int] = field(default_factory=dict)
     chunks: list[ChunkEntities] = field(default_factory=list)
     chunk_loads: ChunkLoads | None = None  # None: not recorded (not a SparkNH 2 server profile)
+    slow_ticks: SlowTicks | None = None  # None: not recorded (not a SparkNH 2 profile)
     tiles: TileEntities | None = None  # None: not recorded (upstream spark, SparkNH before data version 2, a client)
     cpu_model: str = ""
     cpu_threads: int = 0
@@ -425,6 +455,7 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
 
 
 CHURN_LOADS = 20  # a findings threshold: one chunk loaded this often in one profile
+TICK_SPIKE_MS = 1000  # a findings threshold: a tick this long is a freeze players notice
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
 SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
@@ -496,6 +527,22 @@ def _chunk_loads(root: "_Msg") -> ChunkLoads | None:
         named = [(causes[i] if i < len(causes) else "?", n) for i, n in zip(c.ints(6), c.ints(7), strict=False)]
         out.chunks.append(ChurnChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), named))
     return out
+
+
+def _slow_ticks(root: "_Msg") -> SlowTicks | None:
+    if 1001 not in root.raw:
+        return None
+    st = root.msg(1001)
+    rows = zip(st.ints(8), st.floats(9), st.ints(10), strict=False)
+    return SlowTicks(
+        threshold=st.double(1) or 50,
+        ticks=st.int(2),
+        slow=st.int(3),
+        slow_time=st.double(4),
+        slow_gc=st.double(5),
+        buckets=list(zip(st.doubles(6), st.ints(7), strict=False)),
+        listed=[SlowTick(*row) for row in rows],
+    )
 
 
 def _version(platform: "_Msg") -> str:
@@ -594,6 +641,7 @@ def parse(data: bytes) -> Profile:
     # spark numbers the minutes since 1970; 1, 2, 3... read better and work the same with --window.
     p.windows = [_window(i, stats_by_id.get(wid) or _Msg(b"")) for i, wid in enumerate(root.ints(6), 1)]
     p.chunk_loads = _chunk_loads(root)
+    p.slow_ticks = _slow_ticks(root)
     return p
 
 
@@ -1246,12 +1294,12 @@ def span_text(ms: float) -> str:
     return f"{s // 60}m{s % 60:02d}s" if s >= 60 else f"{ms / 1000:.1f}s"
 
 
-def _ms(ms: float) -> str:
+def ms_text(ms: float) -> str:
     return f"{ms / 1000:.1f} s" if ms >= 1000 else f"{ms:.0f} ms"
 
 
 def _gc_text(gcs: dict[str, Gc]) -> str:
-    return ", ".join(f"{n} {g.collections}x avg {_ms(g.avg_ms)}" for n, g in gcs.items() if g.collections)
+    return ", ".join(f"{n} {g.collections}x avg {ms_text(g.avg_ms)}" for n, g in gcs.items() if g.collections)
 
 
 def amount(profile: Profile, value: float) -> str:
@@ -1483,10 +1531,10 @@ def last_hour(
             slow = f"; under 18 for about {span_text(under * 10_000)}" if under else ""
             lines.append(f"TPS: typical {middle(tps):.1f}, lowest {low:.1f} {at(t)}{slow}")
     if tick := m.get("tick median"):
-        text = f"Tick time (10 s medians): {typical(tick, _ms, 'worst')}"
+        text = f"Tick time (10 s medians): {typical(tick, ms_text, 'worst')}"
         if slowest := m.get("tick max"):
             t, top = _peak(slowest)
-            text += f"; slowest tick {_ms(top)} {at(t)}"
+            text += f"; slowest tick {ms_text(top)} {at(t)}"
         lines.append(text)
     if cpu := m.get("cpu game"):
         text = f"CPU: the game {typical(cpu, percent)}"
@@ -1578,7 +1626,7 @@ def _metric_findings(p: Profile, warn: list[str], info: list[str]) -> None:
         t, top = _peak(slowest)
         if top >= 1000:
             game = "client" if p.client else "server"
-            warn.append(f"A tick took {_ms(top)} {point_time(t, start, p.end, what)}: the {game} froze")
+            warn.append(f"A tick took {ms_text(top)} {point_time(t, start, p.end, what)}: the {game} froze")
     growth = heap_growth(m)
     if growth and growth[1] - growth[0] >= max(GIB, 0.15 * p.heap_max):
         low_first, low_last, minutes = growth
@@ -1711,6 +1759,51 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
         lines.append(
             f"{c.loads:6}  {c.world:<{width}}  {where:<16}  {causes_text(c, p.class_sources) or 'no cause sampled'}"
         )
+    return lines
+
+
+def window_at(p: Profile, start_ms: int) -> int:
+    """The id of the window (minute) a time in the profile falls in, 0 if none does."""
+    t = p.start + start_ms
+    for w in p.windows:
+        if w.start <= t < w.start + (w.duration or 60_000):
+            return w.id
+    return 0
+
+
+def slow_tick_when(p: Profile, t: SlowTick) -> str:
+    wid = window_at(p, t.start)
+    return f"at {span_text(t.start)}" + (f" (window {wid})" if wid else "")
+
+
+def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
+    """SparkNH's slow ticks: the slowest ticks of the profile, with the GC pauses in each."""
+    st = p.slow_ticks
+    if st is None:
+        if 0 < p.sparknh_data < 2 and not p.health:
+            return ["\n## Slow ticks: not recorded (SparkNH before data version 2)"]
+        return []
+    over = f"{st.threshold:g} ms or more"
+    if not st.slow:
+        return [f"\n## Slow ticks: none of {st.ticks} ticks took {over}"]
+    lines = [
+        f"\n## Slow ticks: {st.slow} of {st.ticks} ticks took {over} ({_pct(st.slow, st.ticks).strip()}),"
+        f" {ms_text(st.slow_time)} in all"
+    ]
+    if st.slow_gc:
+        lines.append(f"GC paused the game for {ms_text(st.slow_gc)} of that ({_pct(st.slow_gc, st.slow_time).strip()})")
+    bounds = [b for b, _ in st.buckets[1:]] + [0]
+    sizes = [
+        f"{lo:g}-{hi:g} ms: {n}" if hi else f"{lo:g}+ ms: {n}" for (lo, n), hi in zip(st.buckets, bounds, strict=False)
+        if n
+    ]  # fmt: skip
+    if sizes:
+        lines.append("By length: " + ", ".join(sizes))
+    shown = sorted(st.listed, key=lambda t: -t.duration)[:slowest]
+    lines.append(f"The slowest {len(shown)} (the window id works with --window):")
+    for t in shown:
+        gc = f"  GC {t.gc} ms" if t.gc else ""
+        lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}")
     return lines
 
 
@@ -1978,7 +2071,9 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
             each = total / (p.ticks / AUTOSAVE_TICKS)  # small in total, but all of it in one tick per autosave
             if each >= 250:
                 by = f", mostly {mods}" if mods else ""
-                warn.append(f"Each autosave (every 45 s) takes about {_ms(each)} on the {thread}{by}: a stutter each")
+                warn.append(
+                    f"Each autosave (every 45 s) takes about {ms_text(each)} on the {thread}{by}: a stutter each"
+                )
         elif label == "chunk loading from disk" and total >= whole * 0.1:
             warn.append(f"Loading chunks from disk takes {share}: a slow disk, or players flying fast")
         elif label == "lighting" and total >= whole * 0.15:
@@ -2040,13 +2135,13 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
             else "; to see what they do, record only the slow ones: /spark profiler start --only-ticks-over 500"
         )
         warn.append(
-            f"Ticks over 1 s in {len(frozen)} of {len(windows)} minutes (the worst {_ms(slowest.mspt_max)}{at}):"
+            f"Ticks over 1 s in {len(frozen)} of {len(windows)} minutes (the worst {ms_text(slowest.mspt_max)}{at}):"
             f" they recur{how}"
         )
     elif slowest and slowest.mspt_max >= 1000:
-        warn.append(f"A tick took {_ms(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
+        warn.append(f"A tick took {ms_text(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
     elif p.mspt.get("max", 0) >= 1000:  # before the profile started, or in a minute not recorded on its own
-        warn.append(f"A tick took {_ms(p.mspt['max'])} in the last minute: the {game} froze")
+        warn.append(f"A tick took {ms_text(p.mspt['max'])} in the last minute: the {game} froze")
     seconds = p.duration_ms / 1000
     if p.ticks and seconds >= 10 and p.ticks / seconds < 18:
         rate = p.ticks / seconds
@@ -2069,13 +2164,13 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
             continue
         if lone_gc(g, during):
             info.append(
-                f"GC {gc_name}: one collection since start, {_ms(g.avg_ms)}; most likely while the world loaded"
+                f"GC {gc_name}: one collection since start, {ms_text(g.avg_ms)}; most likely while the world loaded"
                 " (Minecraft asks for one then), harmless once"
             )
         else:
             warn.append(
                 f"GC {gc_name}: {g.collections} collections {'during the profile' if during else 'since start'},"
-                f" {_ms(g.avg_ms)} each on average; the {game} stops for each one"
+                f" {ms_text(g.avg_ms)} each on average; the {game} stops for each one"
             )
     if p.heap_max and p.heap_max < 4 * GIB:
         warn.append(f"Max heap {bytes_text(p.heap_max)}: GTNH usually needs 6 GiB or more (-Xmx)")
@@ -2128,6 +2223,20 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         more = p.chunk_loads.churning - 1
         others = f"; {more} more chunks loaded {p.chunk_loads.min_loads}+ times" if more else ""
         warn.append(f"A chunk was loaded {churn.loads} times, {where}{by}{others}")
+    st = p.slow_ticks
+    worst = max(st.listed, key=lambda t: t.duration) if st and st.listed else None
+    if worst and worst.duration >= TICK_SPIKE_MS:
+        spikes = sum(n for lo, n in st.buckets if lo >= TICK_SPIKE_MS) or 1
+        gc = f", GC {worst.gc} ms of it" if worst.gc else ""
+        warn.append(
+            f"{spikes} tick(s) of {ms_text(TICK_SPIKE_MS)} or more, the longest {worst.duration:.0f} ms"
+            f" {slow_tick_when(p, worst)}{gc}"
+        )
+    if st and st.slow_gc >= 1000 and st.slow_gc >= 0.5 * st.slow_time:
+        warn.append(
+            f"GC pauses are {_pct(st.slow_gc, st.slow_time).strip()} of the time in slow ticks ({ms_text(st.slow_gc)}):"
+            " the heap may be too small, or the collector a poor fit"
+        )
     dense = max(p.tiles.chunks if p.tiles else [], key=lambda c: c.ticking, default=None)
     if dense and dense.ticking >= TICKING_TILES_IN_A_CHUNK:
         c = dense
@@ -2154,7 +2263,8 @@ def summary(
         return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p) + chunk_loads(p))
     hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
     view = View(p, pick_thread(p, thread), windows)
-    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + hour + entities(p) + tile_entities(p)
+    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + slow_ticks(p) + hour + entities(p)
+    lines += tile_entities(p)
     lines += chunk_loads(p)
     threads = busiest_threads(p)
     if len(threads) > 1:

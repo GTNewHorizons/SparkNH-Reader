@@ -36,6 +36,10 @@ def doubles(field: int, values: list[float]) -> bytes:
     return blob(field, struct.pack(f"<{len(values)}d", *values))
 
 
+def floats(field: int, values: list[float]) -> bytes:
+    return blob(field, struct.pack(f"<{len(values)}f", *values))
+
+
 def ints(field: int, values: list[int]) -> bytes:
     return blob(field, b"".join(varint(v) for v in values))
 
@@ -595,8 +599,9 @@ def mods(field: int) -> bytes:
 
 
 def gtnh_profile(
-    mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"", chunk_loads: bytes = b""
-) -> bytes:
+    mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"", chunk_loads: bytes = b"",
+    slow_ticks: bytes = b"",
+) -> bytes:  # fmt: skip
     platform, stats, system = gtnh_meta(sparknh_data, tiles)
     frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
@@ -605,6 +610,7 @@ def gtnh_profile(
     meta += blob(18, metrics) if metrics else b""
     windows = window(100, START, 60.0) + window(101, START + 60_000, 70.0)
     extras = blob(1000, chunk_loads) if chunk_loads else b""
+    extras += blob(1001, slow_ticks) if slow_ticks else b""
     return blob(1, meta) + blob(2, thread) + ints(6, [100, 101]) + windows + extras
 
 
@@ -691,11 +697,41 @@ def test_chunk_loads():
     assert "No chunk was loaded 4 times or more." in spark.summary(quiet, "abc", None, None)
 
 
+def slow_tick_stats(longest: float = 1500, gc: int = 900, slow_gc: float = 900) -> bytes:
+    """SlowTickStatistics as SparkNH 2 sends it: 40 slow ticks, the two slowest listed."""
+    out = dbl(1, 50) + num(2, 2400) + num(3, 40) + dbl(4, 4000) + dbl(5, slow_gc)
+    out += doubles(6, [50, 100, 200, 500, 1000, 5000]) + ints(7, [30, 6, 2, 1, 1, 0])
+    return out + ints(8, [10_000, 70_500]) + floats(9, [120, longest]) + ints(10, [0, gc])
+
+
+def test_slow_ticks():
+    p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats()))
+    st = p.slow_ticks
+    assert (st.threshold, st.ticks, st.slow, st.slow_time, st.slow_gc) == (50, 2400, 40, 4000, 900)
+    assert st.buckets[0] == (50, 30) and st.buckets[-1] == (5000, 0)
+    assert st.listed == [spark.SlowTick(10_000, 120, 0), spark.SlowTick(70_500, 1500, 900)]
+
+    text = spark.summary(p, "abc", None, None)
+    assert "## Slow ticks: 40 of 2400 ticks took 50 ms or more (1.7%), 4.0 s in all" in text
+    assert "GC paused the game for 900 ms of that (22.5%)" in text
+    assert "By length: 50-100 ms: 30, 100-200 ms: 6, 200-500 ms: 2, 500-1000 ms: 1, 1000-5000 ms: 1" in text
+    assert "    1500 ms  at 1m10s (window 2)  GC 900 ms" in text and "     120 ms  at 10.0s (window 1)" in text
+    assert "1 tick(s) of 1.0 s or more, the longest 1500 ms at 1m10s (window 2), GC 900 ms of it" in text
+    assert "GC pauses are" not in text
+    gc_bound = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(slow_gc=2500))), "a")
+    assert "GC pauses are 62.5% of the time in slow ticks (2.5 s)" in gc_bound
+    calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(800, 0))), "a")
+    assert "tick(s) of 1.0 s" not in calm and "     800 ms  at 1m10s (window 2)" in calm
+    none = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + num(2, 2400)))
+    assert "## Slow ticks: none of 2400 ticks took 50 ms or more" in spark.summary(none, "abc")
+
+
 def test_tile_entities_not_recorded():
     old = spark.summary(spark.parse(gtnh_profile(sparknh_data=1)), "abc", None, None)
     assert "Tile entities by type: not recorded" in old and "Chunk loads: not recorded" in old
+    assert "Slow ticks: not recorded" in old
     upstream = spark.summary(spark.parse(profile_bytes()), "abc", None, None)
-    assert "Tile entities" not in upstream and "Chunk loads" not in upstream
+    assert "Tile entities" not in upstream and "Chunk loads" not in upstream and "Slow ticks" not in upstream
 
 
 def test_newer_sparknh_data_asks_for_an_update():

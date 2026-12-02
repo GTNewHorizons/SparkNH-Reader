@@ -19,6 +19,7 @@ from test_spark import (
     heap_bytes,
     metrics_bytes,
     profile_bytes,
+    slow_tick_stats,
     str_map,
     tile_stats,
 )
@@ -37,6 +38,7 @@ GETTERS = {  # _Msg getter -> (repeated field, kind of field)
     "msg": (False, "message"),
     "msgs": (True, "message"),
     "doubles": (True, "double"),
+    "floats": (True, "float"),
     "ints": (True, "int"),
     "strs": (True, "string"),
 }
@@ -185,7 +187,11 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
                 "SamplerData",
                 spark.parse,
                 gtnh_profile(
-                    metrics=metrics_bytes(START, 3), sparknh_data=2, tiles=tile_stats(), chunk_loads=chunk_load_stats()
+                    metrics=metrics_bytes(START, 3),
+                    sparknh_data=2,
+                    tiles=tile_stats(),
+                    chunk_loads=chunk_load_stats(),
+                    slow_ticks=slow_tick_stats(),
                 ),
             ),
             ("HealthData", spark.parse_health, health_bytes()),
@@ -201,6 +207,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         "HealthMetadata",
         "TileEntityStatistics.Chunk",
         "ChunkLoadStatistics.Chunk",
+        "SlowTickStatistics",
     ):
         assert msg in reached, f"the test uploads no longer reach {msg}"
     assert any(msg.startswith("Metrics.") or msg.endswith("MetricSeries") for msg in reached)

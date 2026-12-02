@@ -77,6 +77,8 @@ HINTS = {
     " a chunk to copy a /tp command to it",
     "loads": "Chunks loaded over and over while the profile ran, with what loaded them (sampled)   right click or"
     " double click a chunk to copy a /tp command to it",
+    "ticks": "The slowest ticks of the profile, with the time GC paused the game in each   double click: only that"
+    " tick's minute in every tab",
     "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
     " in the per-mod totals",
     "report": "Enter, double click or {calls} on a method: what it calls   {callers}: who calls it   Enter on a minute:"
@@ -375,6 +377,7 @@ class SparkWindow(QWidget):
         self._build_entities()
         self._build_tiles()
         self._build_loads()
+        self._build_ticks()
         self._build_heap()
         self._build_report()
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -537,6 +540,22 @@ class SparkWindow(QWidget):
         column.addWidget(self.load_chunks, 1)
         self._add_tab("loads", page, "Chunk loads")
 
+    def _build_ticks(self) -> None:
+        self.tick_summary = QLabel()
+        self.tick_summary.setWordWrap(True)
+        self.slow_ticks = Table(["ms", "At", "Minute", "GC ms"], self.ink)
+        self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
+        page = QWidget()
+        column = QVBoxLayout(page)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.tick_summary)
+        column.addWidget(self.slow_ticks, 1)
+        self._add_tab("ticks", page, "Slow ticks")
+
+    def _tick_minute(self, wid: object) -> None:
+        if wid:
+            self.set_scope(windows=[wid])
+
     def _build_heap(self) -> None:
         self.heap_classes = Table(["Class", "Mod", "Objects", "Size"], self.ink)
         self.heap_mods = Table(["Mod", "Objects", "Size"], self.ink)
@@ -603,6 +622,7 @@ class SparkWindow(QWidget):
             "entities": profile and bool(self.profile.entities), "heap": heap, "report": profile or heap,
             "tiles": profile and bool(self.profile.tiles and self.profile.tiles.total),
             "loads": profile and self.profile.chunk_loads is not None,
+            "ticks": profile and self.profile.slow_ticks is not None,
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
@@ -870,6 +890,7 @@ class SparkWindow(QWidget):
         self._show_entities(p)
         self._show_tiles(p)
         self._show_loads(p)
+        self._show_ticks(p)
 
     def _minute_text(self) -> str:
         if not self.windows:
@@ -1253,6 +1274,27 @@ class SparkWindow(QWidget):
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
             ])  # fmt: skip
         self.load_chunks.fill(rows, 0, stretch=5)
+
+    def _show_ticks(self, p: spark.Profile) -> None:
+        st = p.slow_ticks or spark.SlowTicks()
+        over = f"{st.threshold:g} ms or more"
+        text = f"{st.slow} of {st.ticks} ticks took {over}" if st.slow else f"No tick took {over}."
+        if st.slow:
+            text += f", {spark.ms_text(st.slow_time)} in all"
+            text += f"; GC paused the game for {spark.ms_text(st.slow_gc)} of it." if st.slow_gc else "."
+            if st.slow > len(st.listed):
+                text += f" The slowest {len(st.listed)} are listed."
+        self.tick_summary.setText(text)
+        top = max((t.duration for t in st.listed), default=1) or 1
+        rows = []
+        for t in st.listed:
+            wid = spark.window_at(p, t.start)
+            rows.append([
+                _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid),
+                _item(spark.span_text(t.start), t.start), _item(str(wid) if wid else "", wid),
+                _item(str(t.gc) if t.gc else "", t.gc),
+            ])  # fmt: skip
+        self.slow_ticks.fill(rows, 0)
 
     def _pair(self) -> tuple[tuple[spark.Heap, str], tuple[spark.Heap, str]] | None:
         """The two summaries compared, earlier first; None when not comparing."""

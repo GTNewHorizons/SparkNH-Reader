@@ -26,6 +26,7 @@ Paste a link or a code and press Enter (or Load), or pick a saved profile from t
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
 | Tile entities | SparkNH reports only: the types and chunks with the most ticking tile entities (updated every tick), GregTech machines and pipes by machine. Double click a chunk to copy a `/tp` to it. |
 | Chunk loads | SparkNH profiles only: chunks loaded 4 times or more while the profile ran, with what loaded them (sampled: the first method outside Minecraft's and Forge's chunk code). Double click a chunk to copy a `/tp` to it. |
+| Slow ticks | SparkNH profiles only: the slowest ticks of 50 ms or more (up to 500), when each ran and how long GC paused the game during it. Double click one to show only its minute in every tab. |
 | Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
 | Text report | The report itself, which you can walk through with the keys below. |
 
@@ -80,6 +81,8 @@ In order, a summary has:
    changes what the percentages mean), TPS and tick times, memory and GC, the machine, Java and JVM arguments.
 2. **Findings:** what stands out (below).
 3. **Worst minutes**, numbered from 1, with the number that works with `--window`.
+   **Slow ticks** (SparkNH 2 profiles): how many ticks took 50 ms or more, by length, and the slowest with their
+   minute and GC pauses.
 4. **The last hour**, when spark sends its metrics (SparkNH does): TPS, tick time, CPU, heap, allocation,
    players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before the profile
    started.
