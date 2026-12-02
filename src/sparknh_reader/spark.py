@@ -274,6 +274,7 @@ class ChurnChunk:
     loads: int
     unloads: int
     causes: list[tuple[str, int]]  # "class.method" that loaded it, sampled: not every load has one
+    unload_causes: list[tuple[str, int]] = field(default_factory=list)  # what queued its unloads, sampled the same way
 
 
 @dataclass
@@ -578,8 +579,12 @@ def _chunk_loads(root: "_Msg") -> ChunkLoads | None:
     )
     for c in cl.msgs(8):
         world = worlds[c.int(1)].str(1) if c.int(1) < len(worlds) else "?"
-        named = [(causes[i] if i < len(causes) else "?", n) for i, n in zip(c.ints(6), c.ints(7), strict=False)]
-        out.chunks.append(ChurnChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), named))
+
+        def named(ids: list[int], counts: list[int]) -> list[tuple[str, int]]:
+            return [(causes[i] if i < len(causes) else "?", n) for i, n in zip(ids, counts, strict=False)]
+
+        loaded, unloaded = named(c.ints(6), c.ints(7)), named(c.ints(8), c.ints(9))
+        out.chunks.append(ChurnChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), loaded, unloaded))
     return out
 
 
@@ -988,17 +993,30 @@ def _mcp_methods(url: str) -> dict[str, str]:
 
 def readable(p: Profile) -> Profile:
     """Rename func_ methods to their MCP names, when the mappings can be had. A mixin's suffix stays:
-    func_78471_a$surround (Angelica wraps the method) becomes renderWorld$surround."""
+    func_78471_a$surround (Angelica wraps the method) becomes renderWorld$surround. Chunk load causes too."""
     frames = [f for t in p.threads for f in t.frames if f.method.startswith("func_")]
-    if not frames:
+    churn = p.chunk_loads.chunks if p.chunk_loads else []
+    if not frames and not any("func_" in cause for c in churn for cause, _ in c.causes + c.unload_causes):
         return p
     names = mcp_names(p.minecraft)
+
+    def rename(method: str) -> str:
+        srg, dollar, rest = method.partition("$")
+        return names[srg] + dollar + rest if srg in names else method
+
     for f in frames:
-        srg, dollar, rest = f.method.partition("$")
-        if srg in names:
-            f.method = names[srg] + dollar + rest
-    p.names = "mcp" if names else "raw"
+        f.method = rename(f.method)
+    for c in churn:
+        c.causes = [(_renamed_cause(cause, rename), n) for cause, n in c.causes]
+        c.unload_causes = [(_renamed_cause(cause, rename), n) for cause, n in c.unload_causes]
+    if frames:
+        p.names = "mcp" if names else "raw"
     return p
+
+
+def _renamed_cause(cause: str, rename: Callable[[str], str]) -> str:
+    cls, dot, method = cause.rpartition(".")
+    return f"{cls}{dot}{rename(method)}" if dot and not cause.startswith("(") else cause
 
 
 def _download(code: str) -> bytes:
@@ -1821,17 +1839,50 @@ def forced_chunks(p: Profile, top: int = 8) -> list[str]:
     return lines
 
 
+_PLAYERS = "net.minecraft.server.management.PlayerManager"
+# What Minecraft's own causes mean, by MCP name and by the func_ name a reader without the mappings sees.
+_IN_VIEW = "block changes sent to players: it had unloaded while in a player's view"
+KNOWN_CAUSES = {
+    name: meaning
+    for mcp, srg, meaning in (
+        (f"{_PLAYERS}$PlayerInstance.onUpdate", f"{_PLAYERS}$PlayerInstance.func_73254_a", _IN_VIEW),
+        (f"{_PLAYERS}.updateMountedMovingPlayer", f"{_PLAYERS}.func_72685_d", "a player moving"),
+        (f"{_PLAYERS}$PlayerInstance.<init>", "", "a player coming near"),
+        (
+            f"{_PLAYERS}$PlayerInstance.removePlayer",
+            f"{_PLAYERS}$PlayerInstance.func_73252_b",
+            "the last player near it left",
+        ),
+        (
+            "net.minecraft.world.WorldServer.saveAllChunks",
+            "net.minecraft.world.WorldServer.func_73044_a",
+            "world save: unloads every chunk no player is near",
+        ),
+        (
+            f"{_PLAYERS}.updatePlayerInstances",
+            f"{_PLAYERS}.func_72693_b",
+            "no player in this world: unloads all of it, every tick",
+        ),
+    )
+    for name in (mcp, srg)
+    if name
+}
+
+
 def load_cause_text(cause: str, sources: dict[str, str] | None = None) -> str:
-    """ "PartStorageBus.onNeighborChanged (appliedenergistics2)" for a "class.method" cause."""
+    """ "PartStorageBus.onNeighborChanged (appliedenergistics2)" for a "class.method" cause; Minecraft's own
+    causes say what they mean."""
     if cause.startswith("("):
         return cause
     cls, _, method = cause.rpartition(".")
     owner = package_of(cls, sources).replace(" (package)", "?")
-    return f"{cls.rpartition('.')[2]}.{method} ({owner})"
+    meaning = f": {KNOWN_CAUSES[cause]}" if cause in KNOWN_CAUSES else ""
+    return f"{cls.rpartition('.')[2]}.{method} ({owner}{meaning})"
 
 
-def causes_text(c: ChurnChunk, sources: dict[str, str] | None, n: int = 3) -> str:
-    return ", ".join(f"{load_cause_text(cause, sources)} {k}" for cause, k in c.causes[:n])
+def causes_text(c: ChurnChunk, sources: dict[str, str] | None, n: int = 3, unloads: bool = False) -> str:
+    causes = c.unload_causes if unloads else c.causes
+    return ", ".join(f"{load_cause_text(cause, sources)} {k}" for cause, k in causes[:n])
 
 
 def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
@@ -1849,7 +1900,7 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
         return lines
     lines.append(
         f"{cl.churning} chunks loaded {cl.min_loads} times or more (something keeps loading them; players rarely do),"
-        " block coordinates of the chunk centre, causes sampled:"
+        " block coordinates of the chunk centre, causes sampled (what loaded them, and what queued their unloads):"
     )
     width = max(len(c.world) for c in cl.chunks[:busiest])
     forced = forced_lookup(p)
@@ -1857,6 +1908,8 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
         where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
         causes = causes_text(c, p.class_sources) or "no cause sampled"
         lines.append(f"{c.loads:6}  {c.world:<{width}}  {where:<16}  {causes}{forced_note(forced, c.world, c.x, c.z)}")
+        if c.unload_causes:
+            lines.append(f"{'':{width + 28}}unloads queued by {causes_text(c, p.class_sources, unloads=True)}")
     return lines
 
 
@@ -1881,6 +1934,15 @@ def kept_text(p: Profile, since: int) -> str:
     return f"in the last {span_text(p.end - p.start - since)} of the profile"
 
 
+def length_buckets(st: SlowTicks) -> list[str]:
+    """ "50-100 ms: 147", ... "1000+ ms: 2": how many slow ticks of each length, the empty ones left out."""
+    bounds = [b for b, _ in st.buckets[1:]] + [0]
+    return [
+        f"{lo:g}-{hi:g} ms: {n}" if hi else f"{lo:g}+ ms: {n}" for (lo, n), hi in zip(st.buckets, bounds, strict=False)
+        if n
+    ]  # fmt: skip
+
+
 def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     """SparkNH's slow ticks: the slowest ticks of the profile, with the GC pauses in each."""
     st = p.slow_ticks
@@ -1898,12 +1960,7 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     ]
     if st.slow_gc:
         lines.append(f"GC paused the game for {ms_text(st.slow_gc)} of that ({_pct(st.slow_gc, st.slow_time).strip()})")
-    bounds = [b for b, _ in st.buckets[1:]] + [0]
-    sizes = [
-        f"{lo:g}-{hi:g} ms: {n}" if hi else f"{lo:g}+ ms: {n}" for (lo, n), hi in zip(st.buckets, bounds, strict=False)
-        if n
-    ]  # fmt: skip
-    if sizes:
+    if sizes := length_buckets(st):
         lines.append("By length: " + ", ".join(sizes))
     shown = sorted(st.listed, key=lambda t: -t.duration)[:slowest]
     lines.append(f"The slowest {len(shown)} (the minute works with --window):")
@@ -2327,9 +2384,12 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
     if churn and churn.loads >= CHURN_LOADS:
         where = f"{churn.world} x {churn.x * 16 + 8} z {churn.z * 16 + 8}"
         by = f" by {causes_text(churn, p.class_sources, 2)}" if churn.causes else ""
+        unloads = (
+            f", its unloads queued by {causes_text(churn, p.class_sources, 1, True)}" if churn.unload_causes else ""
+        )
         more = p.chunk_loads.churning - 1
         others = f"; {more} more chunks loaded {p.chunk_loads.min_loads}+ times" if more else ""
-        warn.append(f"A chunk was loaded {churn.loads} times, {where}{by}{others}")
+        warn.append(f"A chunk was loaded {churn.loads} times, {where}{by}{unloads}{others}")
     st = p.slow_ticks
     worst = max(st.listed, key=lambda t: t.duration) if st and st.listed else None
     if worst and worst.duration >= TICK_SPIKE_MS:

@@ -41,6 +41,9 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
    counts; only ticking ones cost time every tick. **Chunk loads** (SparkNH profiles) lists chunks loaded 4 times
    or more during the profile with the method that loaded them (sampled): a storage bus, barrel upgrade or cable
    reaching into unloaded chunks shows there, at hundreds of loads; players alone load a chunk a few times at most.
+   Newer SparkNH also says what queued the unloads ("unloads queued by"): a world save unloads every chunk no player
+   is near, so a machine that touches such a chunk reloads it after each save. Minecraft's own causes come with
+   what they mean in parentheses.
    **Forced chunks** (SparkNH server reports) counts chunks kept loaded by chunk loaders, by mod and world; a busy
    chunk marked "kept loaded by <mod>" ticks all the time, players nearby or not.
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the

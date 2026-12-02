@@ -704,6 +704,41 @@ def test_chunk_loads():
     assert "No chunk was loaded 4 times or more." in spark.summary(quiet, "abc", None, None)
 
 
+PLAYERS = "net.minecraft.server.management.PlayerManager"
+
+
+def churn_with_unloads() -> bytes:
+    """A chunk Minecraft reloads for players, its unloads queued by world saves: raw func_ names, as uploaded."""
+    out = num(1, 80) + num(2, 90) + num(4, 4) + num(5, 1) + blob(6, blob(1, "Personal World 180") + num(2, 180))
+    out += blob(7, f"{PLAYERS}$PlayerInstance.func_73254_a") + blob(7, "net.minecraft.world.WorldServer.func_73044_a")
+    chunk = num(1, 0) + num(2, -13) + num(3, 3) + num(4, 76) + num(5, 76) + ints(6, [0]) + ints(7, [72])
+    return out + blob(8, chunk + ints(8, [1]) + ints(9, [70]))
+
+
+def test_chunk_loads_say_what_queued_the_unloads(monkeypatch):
+    p = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=churn_with_unloads()))
+    chunk = p.chunk_loads.chunks[0]
+    assert chunk.unload_causes == [("net.minecraft.world.WorldServer.func_73044_a", 70)]
+    raw = spark.summary(p, "abc")
+    assert "PlayerInstance.func_73254_a (minecraft: block changes sent to players" in raw  # labelled without MCP too
+    monkeypatch.setattr(
+        spark, "mcp_names", lambda minecraft: {"func_73254_a": "onUpdate", "func_73044_a": "saveAllChunks"}
+    )
+    spark.readable(p)
+    assert chunk.causes == [(f"{PLAYERS}$PlayerInstance.onUpdate", 72)]
+    assert p.names == ""  # no call tree frame was renamed: the header says nothing about names
+    text = spark.summary(p, "abc")
+    assert (
+        "    76  Personal World 180  x -200 z 56       PlayerManager$PlayerInstance.onUpdate (minecraft: block changes"
+        " sent to players: it had unloaded while in a player's view) 72"
+    ) in text
+    assert (
+        f"{'':46}unloads queued by WorldServer.saveAllChunks (minecraft: world save: unloads every chunk no player is"
+        " near) 70"
+    ) in text
+    assert ", its unloads queued by WorldServer.saveAllChunks" in text  # the finding
+
+
 def forced_stats(chunks: int = 1200) -> bytes:
     """ForcedChunkStatistics as SparkNH 2 sends it: a GregTech loader on the pipe chunk, a player's in the Nether."""
     gt = (

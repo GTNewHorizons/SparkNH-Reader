@@ -621,6 +621,178 @@ class Timeline(QWidget):
             self.picked.emit(None if self.selected == {wid} else wid)
 
 
+class SlowTickChart(QWidget):
+    """SparkNH's slowest ticks on the profile's time line, log scale, over bands for its minutes: when the slow ticks
+    came, and whether they bunch up. spark keeps call trees per minute, not per tick, so a click picks a minute: its id
+    is emitted (None when it was the one already picked)."""
+
+    picked = Signal(object)
+    LEFT, BOTTOM, TOP, RIGHT = 56, 22, 24, 10
+
+    def __init__(self, ink_of: Callable[[], Ink]) -> None:
+        super().__init__()
+        self.ink_of = ink_of
+        self.profile: spark.Profile | None = None
+        self.ticks: list[spark.SlowTick] = []
+        self.bands: list[tuple[int, float, float]] = []  # window id, start and end in ms since the profile started
+        self.selected: set[int] = set()
+        self.hover: spark.SlowTick | int | None = None  # a tick, or a minute's id
+        self.setMouseTracking(True)
+        self.setMinimumHeight(200)
+
+    def set_profile(self, profile: spark.Profile | None, selected: list[int] | None) -> None:
+        self.profile = profile
+        st = profile.slow_ticks if profile else None
+        self.ticks = list(st.listed) if st else []
+        self.bands = []
+        if profile and profile.start:
+            for w in profile.windows:
+                if w.ticks and w.start:
+                    start = w.start - profile.start
+                    self.bands.append((w.id, start, start + (w.duration or 60_000)))
+        self.selected = set(selected or ())
+        self.update()
+
+    def _span(self) -> float:
+        ends = [b[2] for b in self.bands] + [t.start + t.duration for t in self.ticks]
+        p = self.profile
+        if p and p.end and p.start:
+            ends.append(p.end - p.start)
+        return max(ends, default=60_000) or 60_000
+
+    def _range(self) -> tuple[float, float]:
+        st = self.profile.slow_ticks if self.profile else None
+        lo = st.threshold if st else 50.0
+        hi = max((t.duration for t in self.ticks), default=lo * 4)
+        return lo, max(hi * 1.3, lo * 4)
+
+    def _plot(self) -> QRectF:
+        width, height = self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM
+        return QRectF(self.LEFT, self.TOP, width, height)
+
+    def _x(self, ms: float, plot: QRectF) -> float:
+        return plot.left() + ms / self._span() * plot.width()
+
+    def _y(self, ms: float, plot: QRectF) -> float:
+        lo, hi = self._range()
+        t = (math.log10(max(ms, lo)) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
+        return plot.bottom() - t * plot.height()
+
+    @staticmethod
+    def mostly_gc(t: spark.SlowTick) -> bool:
+        return t.gc * 2 >= t.duration
+
+    def paintEvent(self, event) -> None:
+        c = self.ink_of()
+        p = QPainter(self)
+        p.setRenderHint(QPainter.RenderHint.Antialiasing)
+        plot = self._plot()
+        if not self.ticks:
+            p.setPen(c.muted)
+            p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No slow tick in this profile")
+            return
+        small = p.font()
+        small.setPointSizeF(small.pointSizeF() * 0.85)
+        p.setFont(small)
+        for i, (wid, start, end) in enumerate(self.bands):
+            band = QColor(c.primary if wid in self.selected or self.hover == wid else c.muted)
+            band.setAlpha(55 if wid in self.selected else 35 if self.hover == wid else 18 if i % 2 == 0 else 0)
+            p.fillRect(
+                QRectF(self._x(start, plot), plot.top(), self._x(end, plot) - self._x(start, plot), plot.height()), band
+            )
+        lo, hi = self._range()
+        grid = QColor(c.muted)
+        grid.setAlpha(60)
+        drawn: list[float] = []
+        for ms in (lo, 1000, 100, 10000, 500, 5000, 200, 2000, 20000, 50000):  # most useful first
+            y = self._y(ms, plot)
+            if not lo <= ms <= hi or any(abs(y - d) < 18 for d in drawn):
+                continue
+            drawn.append(y)
+            second = ms == 1000
+            p.setPen(QPen(c.fg if second else grid, 1, Qt.PenStyle.DashLine if second else Qt.PenStyle.SolidLine))
+            p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
+            p.setPen(c.muted)
+            label = f"{ms / 1000:g} s" if ms >= 1000 else f"{ms:g} ms"
+            right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+            p.drawText(QRectF(0, y - 8, self.LEFT - 6, 16), right, label)
+        for t in sorted(self.ticks, key=lambda t: t.duration):  # the longest drawn last, on top
+            x, y = self._x(t.start, plot), self._y(t.duration, plot)
+            color = QColor(c.series(2) if self.mostly_gc(t) else c.bad if t.duration >= 1000 else c.primary)
+            if self.selected and spark.window_at(self.profile, t.start) not in self.selected:
+                color.setAlpha(70)
+            p.setPen(QPen(color, 1.5))
+            p.drawLine(QPointF(x, plot.bottom()), QPointF(x, y))
+            p.setBrush(color)
+            p.drawEllipse(QPointF(x, y), 4 if t is self.hover else 2.5, 4 if t is self.hover else 2.5)
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.setPen(c.muted)
+        for wid, start, end in self.bands:
+            if self._x(end, plot) - self._x(start, plot) >= 24:
+                where = QRectF(self._x(start, plot), plot.bottom() + 4, self._x(end, plot) - self._x(start, plot), 16)
+                p.drawText(where, Qt.AlignmentFlag.AlignCenter, f"minute {wid}" if where.width() >= 70 else str(wid))
+        self._legend(p, c)
+
+    def _legend(self, p: QPainter, c: Ink) -> None:
+        x = float(self.LEFT)
+        metrics = p.fontMetrics()
+        for color, text in ((c.primary, "a slow tick"), (c.bad, "1 s or more"), (c.series(2), "mostly GC")):
+            p.setBrush(color)
+            p.setPen(Qt.PenStyle.NoPen)
+            p.drawEllipse(QPointF(x + 4, 12), 4, 4)
+            p.setPen(c.muted)
+            p.drawText(QPointF(x + 14, 16), text)
+            x += 14 + metrics.horizontalAdvance(text) + 18
+        p.setBrush(Qt.BrushStyle.NoBrush)
+        p.drawText(QPointF(x, 16), "bands: the minutes, click one to see only it in every tab")
+
+    def _at(self, pos: QPointF) -> spark.SlowTick | int | None:
+        plot = self._plot()
+        if not plot.adjusted(-6, -6, 6, 6).contains(pos):
+            return None
+        near = [
+            (abs(self._x(t.start, plot) - pos.x()) + abs(self._y(t.duration, plot) - pos.y()) / 4, t)
+            for t in self.ticks
+            if abs(self._x(t.start, plot) - pos.x()) <= 5 and pos.y() >= self._y(t.duration, plot) - 6
+        ]
+        if near:
+            return min(near, key=lambda n: n[0])[1]
+        ms = (pos.x() - plot.left()) / plot.width() * self._span()
+        return next((wid for wid, start, end in self.bands if start <= ms < end), None)
+
+    def mouseMoveEvent(self, event) -> None:
+        found = self._at(event.position())
+        if found != self.hover:
+            self.hover = found
+            self.update()
+        if found is None:
+            QToolTip.hideText()
+            return
+        if isinstance(found, spark.SlowTick):
+            wid = spark.window_at(self.profile, found.start)
+            tip = f"{found.duration:.0f} ms at {spark.span_text(found.start)}"
+            tip += f", GC {found.gc} ms of it" if found.gc else ", no GC pause"
+        else:
+            wid = found
+            mine = [t for t in self.ticks if spark.window_at(self.profile, t.start) == wid]
+            tip = f"Minute {wid}: {len(mine)} of the listed slow ticks"
+            if mine:
+                tip += f", the slowest {max(t.duration for t in mine):.0f} ms"
+        if wid:
+            tip += "\n" + ("Click: back to all minutes" if self.selected == {wid} else f"Click: only minute {wid}")
+        QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+
+    def leaveEvent(self, event) -> None:
+        self.hover = None
+        self.update()
+
+    def mousePressEvent(self, event) -> None:
+        found = self._at(event.position())
+        wid = spark.window_at(self.profile, found.start) if isinstance(found, spark.SlowTick) else found
+        if wid:
+            self.picked.emit(None if self.selected == {wid} else wid)
+
+
 class BarDelegate(QStyledItemDelegate):
     """Cells with a share (BAR_ROLE) get a bar behind their text; HEAT_ROLE, MOD_ROLE and MUTED_ROLE colour it."""
 

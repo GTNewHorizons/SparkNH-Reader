@@ -247,6 +247,7 @@ def test_spark_chunk_loads_tab(open_window, monkeypatch):
         assert "3 chunks were loaded 4 times or more" in sw.load_summary.text()
         assert sw.load_chunks.proxy.rowCount() == 2 and sw.load_chunks.proxy.index(0, 0).data() == "120"
         assert "PartStorageBus.onNeighborChanged" in sw.load_chunks.proxy.index(0, 5).data()
+        assert sw.load_chunks.proxy.index(0, 6).data() == ""  # no unload cause sampled
         sw._copy_tp(sw.load_chunks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
         assert QApplication.clipboard().text() == "/tp 56 ~ -24"
         sw.show_tab("loads")
@@ -294,10 +295,17 @@ def test_spark_slow_ticks_tab(open_window, monkeypatch):
         assert "40 of 2400 ticks took 50 ms or more" in sw.tick_summary.text()
         assert sw.slow_ticks.proxy.rowCount() == 2 and sw.slow_ticks.proxy.index(0, 0).data() == "1500"
         assert sw.slow_ticks.proxy.index(0, 3).data() == "900"
+        assert "By length:" in sw.tick_summary.text()
+        assert sw.tick_minutes.proxy.rowCount() == len([w for w in sw.profile.windows if w.ticks])
+        top = sw.tick_minutes.proxy.index(0, 0)  # most time in slow ticks first
+        assert top.data() == "2" and sw.tick_minutes.proxy.index(0, 3).data() == "1"
+        assert len(sw.tick_chart.ticks) == 2 and sw.tick_chart.bands
         sw.show_tab("ticks")
         sw.grab()
         sw._tick_minute(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
-        assert sw.windows == [2]
+        wait_for(lambda: sw.windows == [2] and sw.tick_chart.selected == {2})
+        sw.tick_chart.picked.emit(None)
+        wait_for(lambda: not sw.windows)
     finally:
         sw.close()
 

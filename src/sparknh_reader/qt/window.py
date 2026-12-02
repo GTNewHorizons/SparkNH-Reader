@@ -58,6 +58,7 @@ from .widgets import (
     Ink,
     PartsBar,
     ReportHighlighter,
+    SlowTickChart,
     Timeline,
     expand_hot,
     ink,
@@ -75,12 +76,12 @@ HINTS = {
     "entities": "Right click or double click a chunk to copy a /tp command to it",
     "tiles": "Ticking: updated every tick. Only the busiest types and chunks are recorded   right click or double click"
     " a chunk to copy a /tp command to it",
-    "loads": "Chunks loaded over and over while the profile ran, with what loaded them (sampled)   right click or"
-    " double click a chunk to copy a /tp command to it",
+    "loads": "Chunks loaded over and over while the profile ran, with what loaded them and what queued their unloads"
+    " (sampled)   right click or double click a chunk to copy a /tp command to it",
     "forced": "Chunks kept loaded by chunk loaders (Forge chunk loading tickets), by mod and world   right click or"
     " double click a chunk to copy a /tp command to it",
-    "ticks": "The slowest ticks of the profile, with the time GC paused the game in each   double click: only that"
-    " tick's minute in every tab",
+    "ticks": "spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row,"
+    " to see only that minute in every tab (Call tree, Methods...)",
     "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
     " in the per-mod totals",
     "report": "Enter, double click or {calls} on a method: what it calls   {callers}: who calls it   Enter on a minute:"
@@ -533,7 +534,7 @@ class SparkWindow(QWidget):
     def _build_loads(self) -> None:
         self.load_summary = QLabel()
         self.load_summary.setWordWrap(True)
-        self.load_chunks = Table(["Loads", "Unloads", "World", "x", "z", "Loaded by"], self.ink)
+        self.load_chunks = Table(["Loads", "Unloads", "World", "x", "z", "Loaded by", "Unloads queued by"], self.ink)
         self.load_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.load_chunks.data_at()))
         self.load_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.load_chunks))
         page = QWidget()
@@ -564,18 +565,41 @@ class SparkWindow(QWidget):
     def _build_ticks(self) -> None:
         self.tick_summary = QLabel()
         self.tick_summary.setWordWrap(True)
+        self.tick_chart = SlowTickChart(self.ink)
+        self.tick_chart.picked.connect(lambda wid: self.set_scope(windows=None if wid is None else [wid]))
+        self.tick_minutes = Table(
+            ["Minute", "At", "TPS", "Slow ticks", "1 s+", "Slowest ms", "In slow ticks", "GC"], self.ink
+        )
+        self.tick_minutes.doubleClicked.connect(lambda index: self._tick_minute(self.tick_minutes.data_at()))
         self.slow_ticks = Table(["ms", "At", "Minute", "GC ms"], self.ink)
         self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
+        minutes, slowest = QWidget(), QWidget()
+        for box, title, table in (
+            (minutes, "Each minute (the slow ticks are counted from the listed ones)", self.tick_minutes),
+            (slowest, "The slowest ticks", self.slow_ticks),
+        ):
+            inner = QVBoxLayout(box)
+            inner.setContentsMargins(0, 0, 0, 0)
+            inner.addWidget(QLabel(title))
+            inner.addWidget(table, 1)
+        tables = QSplitter()
+        tables.addWidget(minutes)
+        tables.addWidget(slowest)
+        tables.setSizes([700, 400])
         page = QWidget()
         column = QVBoxLayout(page)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.tick_summary)
-        column.addWidget(self.slow_ticks, 1)
+        split = QSplitter(Qt.Orientation.Vertical)
+        split.addWidget(self.tick_chart)
+        split.addWidget(tables)
+        split.setSizes([300, 400])
+        column.addWidget(split, 1)
         self._add_tab("ticks", page, "Slow ticks")
 
     def _tick_minute(self, wid: object) -> None:
         if wid:
-            self.set_scope(windows=[wid])
+            self.set_scope(windows=None if self.windows == [wid] else [wid])
 
     def _build_heap(self) -> None:
         self.heap_classes = Table(["Class", "Mod", "Objects", "Size"], self.ink)
@@ -1291,12 +1315,15 @@ class SparkWindow(QWidget):
         for c in cl.chunks:
             x, z = c.x * 16 + 8, c.z * 16 + 8
             causes = spark.causes_text(c, p.class_sources, 5) or "no cause sampled"
-            full = "\n".join(f"{n} {k}" for n, k in c.causes)
+            unloads = spark.causes_text(c, p.class_sources, 5, unloads=True)
+            full = "\n".join(f"{spark.load_cause_text(n, p.class_sources)} {k}" for n, k in c.causes)
+            full_unloads = "\n".join(f"{spark.load_cause_text(n, p.class_sources)} {k}" for n, k in c.unload_causes)
             rows.append([
                 _item(str(c.loads), c.loads, c.loads / top, data=(x, z)), _item(str(c.unloads), c.unloads),
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
+                _item(unloads, tip=full_unloads),
             ])  # fmt: skip
-        self.load_chunks.fill(rows, 0, stretch=5)
+        self.load_chunks.fill(rows, 0, stretch=6, wide=5)
 
     def _show_forced(self, p: spark.Profile) -> None:
         fc = p.forced or spark.ForcedChunks()
@@ -1335,17 +1362,39 @@ class SparkWindow(QWidget):
             text += f"; GC paused the game for {spark.ms_text(st.slow_gc)} of it." if st.slow_gc else "."
             if st.slow > len(st.listed):
                 text += f" The slowest {len(st.listed)} are listed."
+            if sizes := spark.length_buckets(st):
+                text += " By length: " + ", ".join(sizes) + "."
         self.tick_summary.setText(text)
+        self.tick_chart.set_profile(p, self.windows)
         top = max((t.duration for t in st.listed), default=1) or 1
+        by_minute: dict[int, list[spark.SlowTick]] = {}
         rows = []
         for t in st.listed:
             wid = spark.window_at(p, t.start)
+            by_minute.setdefault(wid, []).append(t)
             rows.append([
                 _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid),
                 _item(spark.span_text(t.start), t.start), _item(str(wid) if wid else "", wid),
                 _item(str(t.gc) if t.gc else "", t.gc),
             ])  # fmt: skip
-        self.slow_ticks.fill(rows, 0)
+        self.slow_ticks.fill(rows, 0, stretch=-1)
+        most = max((len(v) for v in by_minute.values()), default=1) or 1
+        minutes = []
+        for w in p.windows if st.listed else []:
+            if not w.ticks:
+                continue
+            mine = by_minute.get(w.id, [])
+            slow_time = sum(t.duration for t in mine)
+            gc = sum(t.gc for t in mine)
+            minutes.append([
+                _item(str(w.id), w.id, data=w.id),
+                _item(spark.span_text(w.start - p.start) if w.start else "", w.start),
+                _item(f"{w.tps:.1f}", w.tps), _item(str(len(mine)), len(mine), len(mine) / most),
+                _item(str(sum(t.duration >= 1000 for t in mine)), sum(t.duration >= 1000 for t in mine)),
+                _item(f"{w.mspt_max:.0f}", w.mspt_max), _item(spark.ms_text(slow_time), slow_time),
+                _item(spark.ms_text(gc) if gc else "", gc),
+            ])  # fmt: skip
+        self.tick_minutes.fill(minutes, 6, stretch=-1)
 
     def _pair(self) -> tuple[tuple[spark.Heap, str], tuple[spark.Heap, str]] | None:
         """The two summaries compared, earlier first; None when not comparing."""

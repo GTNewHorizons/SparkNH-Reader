@@ -26,8 +26,8 @@ Paste a link or a code and press Enter (or Load), or pick a saved profile from t
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
 | Tile entities | SparkNH reports only: the types and chunks with the most ticking tile entities (updated every tick), GregTech machines and pipes by machine. Double click a chunk to copy a `/tp` to it. |
 | Forced chunks | SparkNH server reports only: chunks kept loaded by chunk loaders (Forge chunk loading tickets), by mod and world, with how many tickets are for players or on entities, and the chunks themselves (up to 1024). Double click a chunk to copy a `/tp` to it. |
-| Chunk loads | SparkNH profiles only: chunks loaded 4 times or more while the profile ran, with what loaded them (sampled: the first method outside Minecraft's and Forge's chunk code). Double click a chunk to copy a `/tp` to it. |
-| Slow ticks | SparkNH profiles only: the slowest ticks of 50 ms or more (up to 500), when each ran and how long GC paused the game during it. Double click one to show only its minute in every tab. |
+| Chunk loads | SparkNH profiles only: chunks loaded 4 times or more while the profile ran, with what loaded them and what queued their unloads (sampled: the first method outside Minecraft's and Forge's chunk code; Minecraft's own causes say what they mean). Double click a chunk to copy a `/tp` to it. |
+| Slow ticks | SparkNH profiles only: the slowest ticks of 50 ms or more (up to 500) on the profile's time line, over bands for its minutes, then each minute's count and the slowest ticks with how long GC paused the game in each. spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row, to show only that minute in every tab. |
 | Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
 | Text report | The report itself, which you can walk through with the keys below. |
 
@@ -92,7 +92,8 @@ In order, a summary has:
    SparkNH keeps only the busiest types and chunks, so these lists don't add up to the totals.
    **Forced chunks** (SparkNH 2): what chunk loaders keep loaded, by mod and world; busy chunks a loader keeps
    loaded are marked "kept loaded by" in the lists above.
-   **Chunk loads** (SparkNH 2 profiles): chunks loaded over and over while the profile ran, and what loaded them.
+   **Chunk loads** (SparkNH 2 profiles): chunks loaded over and over while the profile ran, what loaded them, and
+   (newer SparkNH) what queued their unloads.
 7. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
 
 A lock profile (`/spark profiler start --lock`) says so in its Mode line: its times are how long threads waited
