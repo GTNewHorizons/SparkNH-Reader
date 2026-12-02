@@ -499,6 +499,8 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
 CHURN_LOADS = 20  # a findings threshold: one chunk loaded this often in one profile
 FORCED_CHUNKS = 1000  # a findings threshold: chunks kept loaded by chunk loading tickets
 TICK_SPIKE_MS = 1000  # a findings threshold: a tick this long is a freeze players notice
+SAVE_SPIKE_MS = 200  # slow ticks this long are checked for the world save's rhythm
+SAVE_EVERY_MS = 45_000  # Minecraft saves every world every 900 ticks: 45 s at 20 TPS, longer when it lags
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
 SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
@@ -1943,6 +1945,29 @@ def length_buckets(st: SlowTicks) -> list[str]:
     ]  # fmt: skip
 
 
+def save_rhythm(st: SlowTicks) -> list[int]:
+    """The starts (ms) of long slow ticks that come one world save apart: 4 or more, at least half of the long ones.
+    Empty when they don't keep that rhythm. Ticks within 5 s of each other count as one spike."""
+    spikes: list[int] = []
+    for t in sorted((t for t in st.listed if t.duration >= max(SAVE_SPIKE_MS, st.threshold)), key=lambda t: t.start):
+        if not spikes or t.start - spikes[-1] > 5_000:
+            spikes.append(t.start)
+    best: list[int] = []
+    for i, first in enumerate(spikes):
+        chain = [first]
+        for later in spikes[i + 1 :]:
+            gap = later - chain[-1]
+            if gap > SAVE_EVERY_MS * 1.5:  # lag stretches 900 ticks; catching up shortens them a little
+                break
+            if gap >= SAVE_EVERY_MS * 0.9:
+                chain.append(later)
+        if len(chain) > len(best):
+            best = chain
+    gaps = [b - a for a, b in zip(best, best[1:], strict=False)]
+    steady = bool(gaps) and max(gaps) - min(gaps) <= 8_000
+    return best if steady and len(best) >= 4 and len(best) * 2 >= len(spikes) else []
+
+
 def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     """SparkNH's slow ticks: the slowest ticks of the profile, with the GC pauses in each."""
     st = p.slow_ticks
@@ -2398,6 +2423,19 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         warn.append(
             f"{spikes} tick(s) of {ms_text(TICK_SPIKE_MS)} or more, the longest {worst.duration:.0f} ms"
             f" {slow_tick_when(p, worst)}{gc}"
+        )
+    if st and not p.client and (saves := save_rhythm(st)):
+        every = (saves[-1] - saves[0]) / (len(saves) - 1)
+        churn = p.chunk_loads.chunks if p.chunk_loads else []
+        unloads = any(
+            KNOWN_CAUSES.get(cause, "").startswith("world save") for c in churn for cause, _ in c.unload_causes
+        )
+        warn.append(
+            f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from {span_text(saves[0])}):"
+            " Minecraft's world save, every 900 ticks. It writes the changed chunks and unloads every chunk no player"
+            " is near; machines reaching into those load them again"
+            + (' (see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' if unloads else "")
+            + ". Chunk loaders on the edge chunks stop that churn"
         )
     if st and st.slow_gc >= 1000 and st.slow_gc >= 0.5 * st.slow_time:
         warn.append(

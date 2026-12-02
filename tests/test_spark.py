@@ -782,6 +782,31 @@ def slow_tick_stats(longest: float = 1500, gc: int = 900, slow_gc: float = 900) 
     return out + ints(8, [10_000, 70_500]) + floats(9, [120, longest]) + ints(10, [0, gc])
 
 
+def test_world_save_rhythm():
+    def stats(starts: list[int], ms: list[float]) -> spark.SlowTicks:
+        return spark.SlowTicks(listed=[spark.SlowTick(t, d, 0) for t, d in zip(starts, ms, strict=True)])
+
+    # the test server's profile: saves 45 s apart, a short tick after two of them, one unrelated spike
+    starts = [39_600, 84_000, 84_400, 129_000, 174_000, 174_300, 219_000, 264_000, 296_000, 60_000]
+    ms = [402, 622, 239, 536, 607, 207, 540, 674, 380, 80]
+    assert spark.save_rhythm(stats(starts, ms)) == [39_600, 84_000, 129_000, 174_000, 219_000, 264_000]
+    lagging = [0, 52_000, 103_000, 155_000]  # 900 ticks take longer when the server lags
+    assert spark.save_rhythm(stats(lagging, [300] * 4)) == lagging
+    assert spark.save_rhythm(stats([0, 45_000, 90_000], [300] * 3)) == []  # 3 could be chance
+    assert spark.save_rhythm(stats([0, 45_000, 90_000, 135_000], [300, 300, 120, 300])) == []  # under 200 ms
+    assert spark.save_rhythm(stats([0, 45_000, 100_000, 135_000, 200_000], [300] * 5)) == []  # not steady
+    noisy = list(range(0, 300_000, 20_000))  # spikes all the time: no rhythm to point at
+    assert spark.save_rhythm(stats(noisy, [300] * len(noisy))) == []
+
+    listed = ints(8, starts) + floats(9, ms) + ints(10, [0] * len(ms))
+    p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + num(2, 6000) + num(3, 42) + listed))
+    text = spark.summary(p, "abc")
+    assert "The long ticks come every 44.9s (6 times, from 39.6s): Minecraft's world save, every 900 ticks." in text
+    assert "see Chunk loads" not in text
+    both = gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + listed, chunk_loads=churn_with_unloads())
+    assert '(see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' in spark.summary(spark.parse(both), "a")
+
+
 def test_slow_ticks():
     p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats()))
     st = p.slow_ticks

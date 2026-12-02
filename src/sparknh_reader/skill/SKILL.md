@@ -49,7 +49,8 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
    profile missed, or memory that keeps growing, shows there. **Slow ticks** (SparkNH profiles) lists the slowest
    ticks with the minute they fell in (use it with `--window`) and the GC pause inside each: a long tick that is
-   mostly GC points at memory settings, not at a mod.
+   mostly GC points at memory settings, not at a mod. Long ticks every 45 s are the world save (every 900 ticks); with chunk
+   churn whose unloads a world save queued, machines at the base's edge reload chunks after each save.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.
 
 A **health report** (`/spark health upload`) has the statistics and the last hour but no threads: only `summary`
