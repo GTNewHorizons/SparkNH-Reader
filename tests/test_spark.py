@@ -579,12 +579,13 @@ def metrics_bytes(start: int, n: int, low_tps_at: int = -1, heap_to: int = 2 * 2
     return out + blob(9, series(start, [rolling(45.0, 80.0)] * n))
 
 
-def gtnh_meta(sparknh_data: int = 1) -> tuple[bytes, bytes, bytes]:
+def gtnh_meta(sparknh_data: int = 1, tiles: bytes = b"") -> tuple[bytes, bytes, bytes]:
     """Platform, statistics and system as the GTNH build sends them: its version, ping and allocation rate."""
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2)
     platform += blob(8, "Forge (GTNH 2.8.0)") + blob(9, "1.0.3") + num(1000, sparknh_data)
     memory = blob(1, num(1, 3 * 2**30) + num(2, 6 * 2**30) + num(4, 8 * 2**30)) + blob(4, dbl(1, 400 * 2**20))
     stats = blob(1, memory) + blob(4, dbl(1, 19.9)) + blob(6, blob(1, rolling(52.0, 300.0))) + num(7, 2)
+    stats += blob(8, blob(1000, tiles)) if tiles else b""
     return platform, stats, blob(1, num(1, 8))
 
 
@@ -593,8 +594,8 @@ def mods(field: int) -> bytes:
     return out + blob(field, blob(1, "minecraft") + blob(2, blob(1, "Minecraft") + blob(2, "1.7.10") + num(5, 1)))
 
 
-def gtnh_profile(mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1) -> bytes:
-    platform, stats, system = gtnh_meta(sparknh_data)
+def gtnh_profile(mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"") -> bytes:
+    platform, stats, system = gtnh_meta(sparknh_data, tiles)
     frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
     meta = num(2, START) + num(3, 10) + blob(7, platform) + blob(8, stats) + blob(9, system)
@@ -620,6 +621,46 @@ def test_pack_version_from_the_brand():
     assert heap.pack == daily and f"10.13.4.1614, GTNH {daily}, Minecraft" in spark.heap_header(heap, "abc")[0]
     assert spark.parse_heap(heap_bytes([("[B", 3, 300)])).pack == ""  # no NH Coremod, or upstream spark
     assert spark.parse_heap(heap_bytes([("[B", 3, 300)], brand="Forge (GTNH )")).pack == ""
+
+
+def tile_stats(pipes_ticking: int = 1200) -> bytes:
+    """TileEntityStatistics as SparkNH 2 sends it: two types, two worlds, two chunks."""
+    types = blob(3, "gregtech:pipe.fluid.steel") + blob(3, "net.minecraft.tileentity.TileEntityChest")
+    out = num(1, pipes_ticking + 50) + num(2, pipes_ticking) + types
+    out += ints(4, [pipes_ticking, 50]) + ints(5, [pipes_ticking, 0])
+    out += blob(6, blob(1, "Overworld") + num(2, pipes_ticking + 40) + num(3, pipes_ticking) + num(4, 2))
+    out += blob(6, blob(1, "Nether") + num(2, 10) + num(4, 1))
+    pipes = num(2, 3) + num(3, -2) + num(4, pipes_ticking) + num(5, pipes_ticking)
+    out += blob(7, num(1, 0) + pipes + ints(6, [0]) + ints(7, [pipes_ticking]) + ints(8, [pipes_ticking]))
+    chests = num(1, 1) + num(2, 7) + num(3, 7) + num(4, 10) + ints(6, [1]) + ints(7, [10]) + ints(8, [0])
+    return out + blob(7, chests)
+
+
+def test_tile_entities():
+    p = spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats()))
+    t = p.tiles
+    assert (t.total, t.ticking) == (1250, 1200)
+    assert t.types[0] == spark.TileType("gregtech:pipe.fluid.steel", 1200, 1200)
+    assert t.worlds == {"Overworld": (1240, 1200), "Nether": (10, 0)}
+    assert [(c.world, c.x, c.z, c.ticking) for c in t.chunks] == [("Overworld", 3, -2, 1200), ("Nether", 7, 7, 0)]
+    assert t.chunks[1].types == [spark.TileType("net.minecraft.tileentity.TileEntityChest", 10, 0)]
+
+    text = spark.summary(p, "abc", None, None)
+    assert "## Tile entities: 1250 (1200 ticking every tick)" in text
+    assert "gregtech:pipe.fluid.steel 1200/1200, TileEntityChest (minecraft) 0/50" in text
+    assert "By world (ticking/all): Overworld 1200/1240, Nether 0/10" in text
+    assert "1200/1200  Overworld  x 56 z -24" in text and "0/10  Nether" not in text  # fewer than the busiest
+    assert spark.busiest_tile_chunks(p, busiest=0, fullest=1) == [t.chunks[0]]  # then the fullest, here by total alone
+    assert "1200 ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200)" in text
+    calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats(30))), "abc", None, None)
+    assert "ticking tile entities in one chunk" not in calm
+
+
+def test_tile_entities_not_recorded():
+    old = spark.summary(spark.parse(gtnh_profile(sparknh_data=1)), "abc", None, None)
+    assert "Tile entities by type: not recorded" in old
+    upstream = spark.summary(spark.parse(profile_bytes()), "abc", None, None)
+    assert "Tile entities" not in upstream
 
 
 def test_newer_sparknh_data_asks_for_an_update():

@@ -73,6 +73,8 @@ HINTS = {
     "methods": "Double click: what the method calls   right click: who calls it   type to filter",
     "mods": "Own time: time in the mod's own code, library calls it makes included. Double click: its methods",
     "entities": "Right click or double click a chunk to copy a /tp command to it",
+    "tiles": "Ticking: updated every tick. Only the busiest types and chunks are recorded   right click or double click"
+    " a chunk to copy a /tp command to it",
     "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
     " in the per-mod totals",
     "report": "Enter, double click or {calls} on a method: what it calls   {callers}: who calls it   Enter on a minute:"
@@ -369,6 +371,7 @@ class SparkWindow(QWidget):
         self._build_methods()
         self._build_mods()
         self._build_entities()
+        self._build_tiles()
         self._build_heap()
         self._build_report()
         self.tabs.currentChanged.connect(self._tab_changed)
@@ -497,6 +500,27 @@ class SparkWindow(QWidget):
         split.setSizes([400, 800])
         self._add_tab("entities", split, "Entities")
 
+    def _build_tiles(self) -> None:
+        self.tile_types = Table(["Type", "Ticking", "All"], self.ink)
+        self.tile_worlds = Table(["World", "Ticking", "All"], self.ink)
+        self.tile_chunks = Table(["Ticking", "All", "World", "x", "z", "Most"], self.ink)
+        self.tile_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.tile_chunks.data_at()))
+        self.tile_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.tile_chunks))
+        left = QSplitter(Qt.Orientation.Vertical)
+        left.addWidget(self.tile_types)
+        left.addWidget(self.tile_worlds)
+        left.setSizes([600, 200])
+        right = QWidget()
+        column = QVBoxLayout(right)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(QLabel("Busiest chunks: the most ticking, then the fullest (block coordinates of the centre)"))
+        column.addWidget(self.tile_chunks, 1)
+        split = QSplitter()
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setSizes([500, 700])
+        self._add_tab("tiles", split, "Tile entities")
+
     def _build_heap(self) -> None:
         self.heap_classes = Table(["Class", "Mod", "Objects", "Size"], self.ink)
         self.heap_mods = Table(["Mod", "Objects", "Size"], self.ink)
@@ -561,6 +585,7 @@ class SparkWindow(QWidget):
         shown = {
             "overview": profile, "calls": threads, "methods": threads, "mods": threads,
             "entities": profile and bool(self.profile.entities), "heap": heap, "report": profile or heap,
+            "tiles": profile and bool(self.profile.tiles and self.profile.tiles.total),
         }  # fmt: skip
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
@@ -826,6 +851,7 @@ class SparkWindow(QWidget):
             self._show_methods(found)
             self._show_mods(found)
         self._show_entities(p)
+        self._show_tiles(p)
 
     def _minute_text(self) -> str:
         if not self.windows:
@@ -1161,6 +1187,33 @@ class SparkWindow(QWidget):
             ])  # fmt: skip
         self.chunks.fill(rows, 0, stretch=4)
 
+    def _show_tiles(self, p: spark.Profile) -> None:
+        t = p.tiles or spark.TileEntities()
+
+        def ratio(ticking: int, total: int, top: int) -> list[QStandardItem]:
+            return [_item(str(ticking), ticking, ticking / top), _item(str(total), total)]
+
+        top = max((x.ticking for x in t.types), default=1) or 1
+        rows = []
+        for x in t.types:
+            name = spark.tile_type_text(x.name, p.class_sources)
+            rows.append([_item(name, tip=x.name), *ratio(x.ticking, x.total, top)])
+        self.tile_types.fill(rows, 1)
+        top = max((n[1] for n in t.worlds.values()), default=1) or 1
+        self.tile_worlds.fill([[_item(w), *ratio(n[1], n[0], top)] for w, n in t.worlds.items() if n[0]], 1)
+        top = max((c.ticking for c in t.chunks), default=1) or 1
+        rows = []
+        for c in t.chunks:
+            x, z = c.x * 16 + 8, c.z * 16 + 8
+            most = ", ".join(
+                f"{spark.tile_type_text(y.name, p.class_sources)} {y.ticking}/{y.total}" for y in c.types[:4]
+            )
+            rows.append([
+                _item(str(c.ticking), c.ticking, c.ticking / top, data=(x, z)), _item(str(c.total), c.total),
+                _item(c.world), _item(str(x), x), _item(str(z), z), _item(most),
+            ])  # fmt: skip
+        self.tile_chunks.fill(rows, 0, stretch=5)
+
     def _pair(self) -> tuple[tuple[spark.Heap, str], tuple[spark.Heap, str]] | None:
         """The two summaries compared, earlier first; None when not comparing."""
         if self.heap is None or self.other is None:
@@ -1378,13 +1431,14 @@ class SparkWindow(QWidget):
 
     # --- entities
 
-    def _chunk_menu(self, pos) -> None:
-        index = self.chunks.indexAt(pos)
+    def _chunk_menu(self, pos, table: "Table | None" = None) -> None:
+        table = table or self.chunks
+        index = table.indexAt(pos)
         if index.isValid():
-            where = self.chunks.data_at(index.row())
+            where = table.data_at(index.row())
             menu = QMenu(self)
             menu.addAction("Copy a /tp command to this chunk", lambda: self._copy_tp(where))
-            menu.exec(self.chunks.viewport().mapToGlobal(pos))
+            menu.exec(table.viewport().mapToGlobal(pos))
 
     def _copy_tp(self, where: object) -> None:
         if isinstance(where, tuple):

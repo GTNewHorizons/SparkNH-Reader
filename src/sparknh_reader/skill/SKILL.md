@@ -36,7 +36,9 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
    `Class.method`, case does not matter, for example `makeCrater` or `ChunkProviderSpaceCraters`.
 5. `--thread NAME` looks at another thread (the summary lists them); the server thread is the default.
 6. **Entities** lists them by type, by world, and the busiest chunks with block coordinates: a mob farm or
-   dropped items piling up shows there.
+   dropped items piling up shows there. **Tile entities** (SparkNH reports) does the same for ticking tile
+   entities: GregTech machines and pipes by machine (`gregtech:<name>`), others by class and mod. "ticking/all"
+   counts; only ticking ones cost time every tick.
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
    profile missed, or memory that keeps growing, shows there.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.

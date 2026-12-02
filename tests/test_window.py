@@ -198,6 +198,38 @@ def test_spark_metrics_and_health_report(open_window, monkeypatch):
         sw.close()
 
 
+def test_spark_tile_entities_tab(open_window, monkeypatch):
+    from test_spark import gtnh_profile, tile_stats
+
+    from sparknh_reader import spark
+
+    loaded = [
+        (spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats())), "abc"),
+        (spark.parse(gtnh_profile()), "old"),
+    ]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        tab = sw.tab_keys.index("tiles")
+        assert sw.tabs.isTabVisible(tab)
+        assert sw.tile_types.proxy.index(0, 0).data() == "gregtech:pipe.fluid.steel"
+        assert sw.tile_types.proxy.index(0, 1).data() == "1200"
+        assert sw.tile_worlds.proxy.rowCount() == 2 and sw.tile_chunks.proxy.rowCount() == 2
+        sw._copy_tp(sw.tile_chunks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
+        assert QApplication.clipboard().text() == "/tp 56 ~ -24"
+        sw.show_tab("tiles")
+        sw.grab()
+        sw.digest = None
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        assert not sw.tabs.isTabVisible(tab) and sw.tile_types.proxy.rowCount() == 0
+    finally:
+        sw.close()
+
+
 def test_spark_lists_profiles_saved_since_it_was_opened(open_window, monkeypatch):
     from pathlib import Path
 

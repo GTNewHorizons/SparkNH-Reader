@@ -1,7 +1,8 @@
 """spark.py reads upload fields by number: check every read against the schemas it has to understand.
 
 data/spark_proto/upstream: lucko/spark spark-common/src/main/proto/spark (8eef91a), what any spark build sends.
-data/spark_proto/sparknh: GTNewHorizons/sparkNH src/main/proto/spark (f08517e), whose extra fields are 1000 and up.
+data/spark_proto/sparknh: GTNewHorizons/sparkNH src/main/proto/spark (algent/next),
+whose extra fields are 1000 and up.
 Copy them again when either changes its schema; the test then names each read that no longer fits.
 """
 
@@ -10,7 +11,7 @@ from dataclasses import dataclass, field
 from functools import cache
 from pathlib import Path
 
-from test_spark import START, gtnh_profile, health_bytes, heap_bytes, metrics_bytes, profile_bytes, str_map
+from test_spark import START, gtnh_profile, health_bytes, heap_bytes, metrics_bytes, profile_bytes, str_map, tile_stats
 
 from sparknh_reader import spark
 
@@ -27,6 +28,7 @@ GETTERS = {  # _Msg getter -> (repeated field, kind of field)
     "msgs": (True, "message"),
     "doubles": (True, "double"),
     "ints": (True, "int"),
+    "strs": (True, "string"),
 }
 _TOKEN = re.compile(r'//[^\n]*|"[^"]*"|[A-Za-z_][\w.]*|\d+|[{}<>;=,\[\]]')
 
@@ -155,7 +157,8 @@ def problems(seen: set[tuple[str, int, str]]) -> list[str]:
     upstream, sparknh = schema("upstream"), schema("sparknh")
     out = []
     for msg, n, getter in sorted(seen):
-        checks = [("SparkNH", sparknh)] if n >= FIRST_EXTENSION else [("upstream", upstream), ("SparkNH", sparknh)]
+        own = n >= FIRST_EXTENSION or msg.split(".<")[0] not in upstream.messages  # SparkNH's own messages
+        checks = [("SparkNH", sparknh)] if own else [("upstream", upstream), ("SparkNH", sparknh)]
         for name, s in checks:
             if why := s.misfit(msg, n, getter):
                 out.append(f"{msg} field {n}, read with _Msg.{getter}: {why} ({name} schema)")
@@ -168,13 +171,24 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         monkeypatch,
         [
             ("SamplerData", spark.parse, profile_bytes(sources=sources)),
-            ("SamplerData", spark.parse, gtnh_profile(metrics=metrics_bytes(START, 3))),
+            (
+                "SamplerData",
+                spark.parse,
+                gtnh_profile(metrics=metrics_bytes(START, 3), sparknh_data=2, tiles=tile_stats()),
+            ),
             ("HealthData", spark.parse_health, health_bytes()),
             ("HeapData", spark.parse_heap, heap_bytes([("[B", 3, 300)])),
         ],
     )
     reached = {msg for msg, _, _ in seen}
-    for msg in ("StackTraceNode", "WindowStatistics", "WorldStatistics.Chunk", "HeapEntry", "HealthMetadata"):
+    for msg in (
+        "StackTraceNode",
+        "WindowStatistics",
+        "WorldStatistics.Chunk",
+        "HeapEntry",
+        "HealthMetadata",
+        "TileEntityStatistics.Chunk",
+    ):
         assert msg in reached, f"the test uploads no longer reach {msg}"
     assert any(msg.startswith("Metrics.") or msg.endswith("MetricSeries") for msg in reached)
     assert problems(seen) == []

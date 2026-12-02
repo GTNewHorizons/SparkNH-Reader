@@ -101,6 +101,9 @@ class _Msg:
     def msgs(self, n: int) -> list["_Msg"]:
         return [_Msg(v) for _, v in self.raw.get(n, ())]
 
+    def strs(self, n: int) -> list[str]:
+        return [bytes(v).decode("utf-8", "replace") for _, v in self.raw.get(n, ())]
+
     def doubles(self, n: int) -> list[float]:
         out: list[float] = []
         for wire, value in self.raw.get(n, ()):
@@ -189,6 +192,34 @@ class ChunkEntities:
 
 
 @dataclass
+class TileType:
+    name: str  # a class name, or "gregtech:<machine>" for GregTech machines and pipes
+    total: int
+    ticking: int  # updated every tick (canUpdate())
+
+
+@dataclass
+class TileChunk:
+    world: str
+    x: int  # chunk coordinates
+    z: int
+    total: int
+    ticking: int
+    types: list[TileType]  # its biggest types, most ticking first; not always all of them
+
+
+@dataclass
+class TileEntities:
+    """SparkNH's tile entity counts (data version 2): only the busiest types and chunks, so sums can fall short."""
+
+    total: int = 0
+    ticking: int = 0
+    types: list[TileType] = field(default_factory=list)  # most ticking first
+    worlds: dict[str, tuple[int, int]] = field(default_factory=dict)  # name -> (total, ticking)
+    chunks: list[TileChunk] = field(default_factory=list)  # most ticking first, then a few full of non-ticking ones
+
+
+@dataclass
 class Series:
     """One of spark's metrics, recorded every 10 s for up to the hour before the upload; oldest first."""
 
@@ -236,6 +267,7 @@ class Profile:
     entity_counts: dict[str, int] = field(default_factory=dict)
     world_entities: dict[str, int] = field(default_factory=dict)
     chunks: list[ChunkEntities] = field(default_factory=list)
+    tiles: TileEntities | None = None  # None: not recorded (upstream spark, SparkNH before data version 2, a client)
     cpu_model: str = ""
     cpu_threads: int = 0
     cpu_process: tuple[float, float] = (0, 0)  # 1m, 15m, as a fraction of all cores
@@ -368,7 +400,8 @@ def _metrics(m: "_Msg") -> dict[str, Series]:
     return out
 
 
-SPARKNH_DATA = 1  # the newest PlatformMetadata.sparknh_data_version this reader understands
+TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
+SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
 
 def spark_text(p: "Profile | Heap") -> str:
@@ -393,6 +426,30 @@ def _pack(platform: "_Msg") -> str:
     """The pack version from SparkNH's brand, "Forge (GTNH 2.8.0)"; "" without NH Coremod or from other builds."""
     m = _PACK.search(platform.str(8).strip())
     return m.group(1) if m else ""
+
+
+def _tile_entities(world: "_Msg") -> TileEntities | None:
+    if 1000 not in world.raw:
+        return None
+    te = world.msg(1000)
+
+    def types(names: list[str], totals: list[int], ticking: list[int]) -> list[TileType]:
+        return [TileType(*row) for row in zip(names, totals, ticking, strict=False)]
+
+    names = te.strs(3)
+    worlds = te.msgs(6)
+    out = TileEntities(
+        total=te.int(1),
+        ticking=te.int(2),
+        types=types(names, te.ints(4), te.ints(5)),
+        worlds={w.str(1): (w.int(2), w.int(3)) for w in worlds},
+    )
+    for c in te.msgs(7):
+        world = worlds[c.int(1)].str(1) if c.int(1) < len(worlds) else "?"
+        chunk_names = [names[i] if i < len(names) else "?" for i in c.ints(6)]
+        chunk_types = types(chunk_names, c.ints(7), c.ints(8))
+        out.chunks.append(TileChunk(world, c.int(2), c.int(3), c.int(4), c.int(5), chunk_types))
+    return out
 
 
 def _version(platform: "_Msg") -> str:
@@ -430,6 +487,7 @@ def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sou
     p.entities = world.int(1)
     p.entity_counts = _entity_counts(world.msgs(2))
     p.world_entities = {w.str(1): w.int(2) for w in world.msgs(3)}
+    p.tiles = _tile_entities(world)
     p.chunks = [
         ChunkEntities(w.str(1), c.int(1), c.int(2), c.int(3), _entity_counts(c.msgs(4)))
         for w in world.msgs(3)
@@ -1521,6 +1579,55 @@ def entities(p: Profile, busiest: int = 5) -> list[str]:
     return lines
 
 
+def tile_type_text(name: str, sources: dict[str, str] | None = None) -> str:
+    """GregTech machines as SparkNH names them, other types by class and mod: "TileEntityChest (Minecraft)"."""
+    if name.startswith("gregtech:"):
+        return name
+    simple = name.rpartition(".")[2]
+    return f"{simple} ({package_of(name, sources).replace(' (package)', '?')})"
+
+
+def tile_ratio_text(t: TileType | TileChunk) -> str:
+    return f"{t.ticking}/{t.total}"
+
+
+def busiest_tile_chunks(p: Profile, busiest: int = 5, fullest: int = 2) -> list[TileChunk]:
+    """The chunks with the most ticking tile entities, then any with more in all than those (cables, storage)."""
+    if p.tiles is None:
+        return []
+    by_ticking = sorted((c for c in p.tiles.chunks if c.ticking), key=lambda c: (-c.ticking, -c.total))[:busiest]
+    most = max((c.total for c in by_ticking), default=0)
+    rest = sorted((c for c in p.tiles.chunks if c not in by_ticking and c.total > most), key=lambda c: -c.total)
+    return by_ticking + rest[:fullest]
+
+
+def tile_entities(p: Profile, busiest: int = 5) -> list[str]:
+    """SparkNH's tile entity counts: the types and chunks with the most ticking ones (pipes, machines, cables)."""
+    t = p.tiles
+    if t is None:
+        if 0 < p.sparknh_data < 2:
+            return ["\n## Tile entities by type: not recorded (SparkNH before data version 2)"]
+        return []
+    if not t.total:
+        return []
+    lines = [f"\n## Tile entities: {t.total} ({t.ticking} ticking every tick)"]
+    if t.types:
+        top = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {tile_ratio_text(x)}" for x in t.types[:10])
+        lines.append(f"Most ticking types (ticking/all): {top}")
+    worlds = sorted(((w, n) for w, n in t.worlds.items() if n[0]), key=lambda kv: (-kv[1][1], -kv[1][0]))
+    if worlds:
+        lines.append("By world (ticking/all): " + ", ".join(f"{w} {n[1]}/{n[0]}" for w, n in worlds[:8]))
+    chunks = busiest_tile_chunks(p, busiest)
+    if chunks:
+        lines.append("Busiest chunks (ticking/all, block coordinates of the chunk centre):")
+        width = max(len(c.world) for c in chunks)
+        for c in chunks:
+            where = f"x {c.x * 16 + 8} z {c.z * 16 + 8}"
+            most = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {tile_ratio_text(x)}" for x in c.types[:3])
+            lines.append(f"{tile_ratio_text(c):>11}  {c.world:<{width}}  {where:<16}  {most}")
+    return lines
+
+
 def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool = False) -> list[str]:
     """The merged tree, branches under min_pct of the thread left out.
 
@@ -1769,7 +1876,11 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
             by = f" ({mods})" if mods else ""
             warn.append(f"World generation takes {share}{by}: pregenerate the world, or the dimension being explored")
         elif label == "tile entities" and total >= whole * 0.3:
-            warn.append(f"Tile entities (machines, pipes, cables) take {share}: {mods or '?'}")
+            ticking = ""
+            if p.tiles and p.tiles.types:
+                top = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {x.ticking}" for x in p.tiles.types[:3])
+                ticking = f"; most ticking: {top}"
+            warn.append(f"Tile entities (machines, pipes, cables) take {share}: {mods or '?'}{ticking}")
         elif label == "entities" and total >= whole * 0.3:
             most = f"; most: {counts_text(p.entity_counts, 3)}" if p.entity_counts else ""
             warn.append(f"Entities take {share} ({p.entities} entities{most})")
@@ -1924,6 +2035,12 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         )
     if p.entity_counts.get("Item", 0) >= 500:
         warn.append(f"{p.entity_counts['Item']} dropped items on the ground")
+    dense = max(p.tiles.chunks if p.tiles else [], key=lambda c: c.ticking, default=None)
+    if dense and dense.ticking >= TICKING_TILES_IN_A_CHUNK:
+        c = dense
+        most = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {x.ticking}" for x in c.types[:3])
+        where = f"{c.world} x {c.x * 16 + 8} z {c.z * 16 + 8}"
+        warn.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most})")
     return [Finding("warn", t) for t in warn] + [Finding("info", t) for t in info]
 
 
@@ -1941,10 +2058,10 @@ def summary(
     if p.health:
         hour = last_hour(p.metrics, 0, p.end, "the report", p.client, p.heap_max)
         found = findings_lines(findings(p, None))
-        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p))
+        return "\n".join(header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p))
     hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
     view = View(p, pick_thread(p, thread), windows)
-    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + hour + entities(p)
+    lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + hour + entities(p) + tile_entities(p)
     threads = busiest_threads(p)
     if len(threads) > 1:
         weights = [(t, sum(t.times)) for t in threads]

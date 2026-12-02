@@ -24,6 +24,7 @@ Paste a link or a code and press Enter (or Load), or pick a saved profile from t
 | Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts; shares of 5% and more are orange, 10% and more red; the busiest mods have a colour each (the same in every tab); Minecraft, Forge and Java frames are greyed. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
 | Methods, Mods | Sortable, filterable tables of own and total time. Double click a mod to list its methods. |
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
+| Tile entities | SparkNH reports only: the types and chunks with the most ticking tile entities (updated every tick), GregTech machines and pipes by machine. Double click a chunk to copy a `/tp` to it. |
 | Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
 | Text report | The report itself, which you can walk through with the keys below. |
 
@@ -82,7 +83,9 @@ In order, a summary has:
    players, entities, tile entities, chunks and ping, every 10 s for up to an hour, also from before the profile
    started.
 5. **Entities** by type, by world, and the busiest chunks with their block coordinates.
-6. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
+6. **Tile entities** (SparkNH 2 and later): the types with the most ticking ones, by world, and the busiest chunks.
+   SparkNH keeps only the busiest types and chunks, so these lists don't add up to the totals.
+7. **The main thread:** methods with the most own and total time, own time per mod, and the hot call paths.
 
 A lock profile (`/spark profiler start --lock`) says so in its Mode line: its times are how long threads waited
 to get a lock, not CPU time.
