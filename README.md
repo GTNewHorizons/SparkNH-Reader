@@ -92,7 +92,8 @@ prerelease. The tag must be a [PEP 440](https://peps.python.org/pep-0440/) versi
 
 Each release is also published to [PyPI](https://pypi.org/project/sparknh-reader/), through trusted publishing (no
 token stored): its `publish-pypi` job waits for a reviewer to approve the `pypi` environment. The repo variable
-`PUBLISH_PYPI` switches that job on.
+`PUBLISH_PYPI` switches that job on. It uploads PEP 740 attestations with the files, so PyPI shows their provenance:
+built by `release-tags.yml` from the tagged commit.
 
 ## License
 
