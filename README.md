@@ -60,7 +60,7 @@ check_updates = false # don't look for a newer version at start
 spark_callers = "k"   # an action id from src/sparknh_reader/keys.py -> its letter
 ```
 
-At start, at most once a day, the app looks for a newer version (on PyPI, else in the GitHub releases) and offers it in a bar: What's new, Update, or Skip this version.
+At start, at most once a day, the app looks for a newer version (on PyPI, else in the GitHub releases) and offers it in a bar: What's new, Update, or Skip this version. A copy running from a checkout (an editable install, as `uv sync` makes) doesn't look at start: pull to update it; the ⚙ dialog can still check.
 
 - **Update** works for a `uv tool install`: the app closes, installs the new version the same way, and starts
   again. If that fails, the next start shows uv's log.

@@ -244,7 +244,7 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
     if len(argv) > 1:
         window.source.setEditText(argv[1])
         window.load()
-    if settings.check_updates:
+    if settings.check_updates and not update.from_source():  # a checkout updates by pulling: no bar at each start
         host.check_updates(window)
     # After an update: the Windows shortcut may start a Python that moved, installed skills may have older instructions
     for name, work in (

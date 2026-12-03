@@ -193,6 +193,7 @@ def window(monkeypatch, tmp_path):
 
     monkeypatch.setattr(update, "current_version", lambda: "1.0.0")
     monkeypatch.setattr(update, "latest_release", lambda: NEW)
+    monkeypatch.setattr(update, "from_source", lambda: False)  # the tests run from the checkout
     host, win = desktop.start(["sparknh-reader-desktop"], tmp_path / "config.toml")
     yield host, win
     win.close()
@@ -259,6 +260,46 @@ def test_a_failed_update_is_told_at_the_next_start(monkeypatch, tmp_path):
     host, win = desktop.start(["sparknh-reader-desktop"], tmp_path / "config.toml")
     try:
         assert shown == [("The update failed: this is still the version from before.", "error: the file is in use")]
+    finally:
+        win.close()
+        host.loop.stop()
+
+
+def test_a_checkout_knows_it_runs_from_source(monkeypatch):
+    class Dist:
+        def __init__(self, text):
+            self.text = text
+
+        def read_text(self, name):
+            assert name == "direct_url.json"
+            return self.text
+
+    def installed(text):
+        monkeypatch.setattr(update.metadata, "distribution", lambda name: Dist(text))
+        return update.from_source()
+
+    assert installed('{"url": "file:///C:/repo", "dir_info": {"editable": true}}')  # uv sync, uv tool install -e
+    assert not installed('{"url": "file:///C:/repo", "dir_info": {}}')  # a folder, installed as a copy
+    assert not installed(None)  # from PyPI: no direct_url.json
+    assert not installed("not json")
+
+    def missing(name):
+        raise update.metadata.PackageNotFoundError(name)
+
+    monkeypatch.setattr(update.metadata, "distribution", missing)
+    assert update.from_source()  # src on the path, not installed
+
+
+def test_a_checkout_shows_no_update_bar_at_start(monkeypatch, tmp_path):
+    pytest.importorskip("PySide6", reason="the desktop UI is an optional extra: uv sync --extra desktop")
+    from sparknh_reader.qt import app as desktop
+
+    checked = []
+    monkeypatch.setattr(update, "from_source", lambda: True)
+    monkeypatch.setattr(desktop.StandaloneHost, "check_updates", lambda self, window, forced=False: checked.append(1))
+    host, win = desktop.start(["sparknh-reader-desktop"], tmp_path / "config.toml")
+    try:
+        assert checked == []
     finally:
         win.close()
         host.loop.stop()

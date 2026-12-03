@@ -61,6 +61,18 @@ def current_version() -> str:
         return "0"
 
 
+def from_source() -> bool:
+    """Running from a checkout (an editable install, or not installed at all): its version is whatever the checkout
+    says, so a release isn't news, and pulling is how it updates."""
+    try:
+        direct = json.loads(metadata.distribution(NAME).read_text("direct_url.json") or "{}")
+    except metadata.PackageNotFoundError:
+        return True
+    except ValueError:
+        return False
+    return bool(direct.get("dir_info", {}).get("editable"))
+
+
 def version_key(version: str) -> tuple | None:
     """A sort key for the PEP 440 versions this project uses (1.2.0, 1.2.0rc1, 1.2.0.post1, 1.2.0.dev3)."""
     m = _VERSION.match(version.strip().lower())
