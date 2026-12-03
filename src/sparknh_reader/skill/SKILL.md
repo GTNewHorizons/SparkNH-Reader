@@ -62,6 +62,12 @@ reads it.
 proves a leak (byte[], int[], Object[] and String are everyone's); ask for a second one taken later and run
 `compare EARLIER LATER`: the classes and mods that grew are the suspects.
 
+SparkNH heap summaries also count what the loaded worlds hold, by class: **Kept alive outside the worlds** lists
+tile entities, entities, chunks and worlds with far more objects in memory than the worlds hold. Those were
+unloaded but are still referenced, which proves a leak from one summary; what they hold (an AE2 grid, a chunk's
+blocks, a whole world) comes on top of their own size. What holds them takes a heap dump (`/spark heapdump`)
+opened in Eclipse MAT (Path to GC roots), or reading the mod's code.
+
 ## Reporting back
 
 - Name the mod and the method, with the percentage and what it means (share of slow ticks, or of all ticks),

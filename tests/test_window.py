@@ -393,3 +393,21 @@ def test_closing_cancels_what_runs_and_stops_the_loop():
     loop.stop()
     assert not loop.thread.is_alive() and time.monotonic() - begun < 2.5
     assert started.cancelled() and not loop.tasks
+
+
+def test_spark_warns_about_objects_kept_alive_outside_the_worlds(open_window, monkeypatch):
+    from test_spark import LEAKY_HEAP, LEAKY_WORLD, heap_bytes
+
+    from sparknh_reader import spark
+
+    leaky = spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=LEAKY_WORLD))
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: (leaky, "Leaky1234"))
+    sw = open_window()
+    try:
+        sw.source.setEditText("Leaky1234")
+        sw.load()
+        wait_for(lambda: sw.heap is not None)
+        assert "299,931 tile entities, entities, chunks or worlds" in sw.heap_summary.text()
+        assert "## Kept alive outside the worlds" in sw.text
+    finally:
+        sw.close()

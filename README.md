@@ -36,7 +36,7 @@ uvx sparknh-reader summary https://spark.lucko.me/XXXXXXXXXX
 
 | Command | What it does |
 |---|---|
-| `summary SOURCE` | The report: setup, findings, worst minutes, entities, where the time goes; for a heap summary, what fills memory |
+| `summary SOURCE` | The report: setup, findings, worst minutes, entities, where the time goes; for a heap summary, what fills memory and what leaked |
 | `tree SOURCE METHOD` | What a method calls, all its call sites merged |
 | `callers SOURCE METHOD` | Who calls a method |
 | `compare EARLIER LATER` | What grew between two heap summaries |

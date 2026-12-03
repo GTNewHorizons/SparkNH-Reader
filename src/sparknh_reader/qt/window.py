@@ -1413,6 +1413,13 @@ class SparkWindow(QWidget):
             return
         self.heap_summary.setText(f"{spark.bytes_text(h.size)} in {len(h.entries):,} classes")
         self.heap_summary.setStyleSheet("")
+        if kept := spark.kept_alive(h):
+            leaked = spark.bytes_text(sum(k.size for k in kept))
+            self.heap_summary.setText(
+                f"{self.heap_summary.text()}. {sum(k.extra for k in kept):,} tile entities, entities, chunks or worlds"
+                f" ({leaked} by themselves) are kept alive outside the loaded worlds: a leak, see the Text report tab"
+            )
+            self.heap_summary.setStyleSheet(f"color: {self._warning_color()};")
         total = h.size or 1
         top = max((e.size for e in h.entries), default=1) or 1
         rows = [

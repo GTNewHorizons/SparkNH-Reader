@@ -12,6 +12,8 @@ from functools import cache
 from pathlib import Path
 
 from test_spark import (
+    LEAKY_HEAP,
+    LEAKY_WORLD,
     START,
     chunk_load_stats,
     forced_stats,
@@ -199,6 +201,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
             ),
             ("HealthData", spark.parse_health, health_bytes()),
             ("HeapData", spark.parse_heap, heap_bytes([("[B", 3, 300)])),
+            ("HeapData", spark.parse_heap, heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=LEAKY_WORLD)),
         ],
     )
     reached = {msg for msg, _, _ in seen}
@@ -212,6 +215,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         "ChunkLoadStatistics.Chunk",
         "SlowTickStatistics",
         "ForcedChunkStatistics.Entry",
+        "WorldObjects.ClassCount",
     ):
         assert msg in reached, f"the test uploads no longer reach {msg}"
     assert any(msg.startswith("Metrics.") or msg.endswith("MetricSeries") for msg in reached)

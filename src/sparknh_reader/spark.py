@@ -408,6 +408,24 @@ class HeapEntry:
 
 
 @dataclass
+class WorldObjects:
+    """SparkNH heap summaries: how many objects of each class the loaded worlds hold, per kind of object."""
+
+    tile_entities: dict[str, int] = field(default_factory=dict)
+    entities: dict[str, int] = field(default_factory=dict)
+    chunks: dict[str, int] = field(default_factory=dict)
+    worlds: dict[str, int] = field(default_factory=dict)
+
+    def kinds(self) -> list[tuple[str, dict[str, int]]]:
+        return [
+            ("tile entity", self.tile_entities),
+            ("entity", self.entities),
+            ("chunk", self.chunks),
+            ("world", self.worlds),
+        ]
+
+
+@dataclass
 class Heap:
     """A heap summary (/spark heapsummary): what is in memory, per class."""
 
@@ -426,6 +444,7 @@ class Heap:
     uptime_ms: int = 0  # how long the game had been running then
     entries: list[HeapEntry] = field(default_factory=list)
     metrics: dict[str, Series] = field(default_factory=dict)
+    world_objects: WorldObjects | None = None  # SparkNH 2, servers (and clients on a remote server)
 
     @property
     def size(self) -> int:
@@ -782,7 +801,15 @@ def parse_heap(data: bytes) -> Heap:
         uptime_ms=stats.int(3),
         entries=_merged_entries(root.msgs(2)),
         metrics=_metrics(meta.msg(9)),
+        world_objects=_world_objects(root.msg(1000)) if 1000 in root.raw else None,
     )
+
+
+def _world_objects(m: "_Msg") -> WorldObjects:
+    def counts(n: int) -> dict[str, int]:
+        return {c.str(1): c.int(2) for c in m.msgs(n)}
+
+    return WorldObjects(counts(1), counts(2), counts(3), counts(4))
 
 
 _PRIMITIVES = {
@@ -2551,12 +2578,87 @@ def heap_by_owner(entries: Iterable[HeapEntry]) -> dict[str, list[int]]:
     return out
 
 
+@dataclass
+class KeptAlive:
+    """A class of tile entities, entities, chunks or worlds with more objects in memory than the loaded worlds hold."""
+
+    kind: str  # "tile entity", "entity", "chunk" or "world"
+    cls: str
+    in_memory: int
+    in_worlds: int
+    size: int  # bytes of the extra objects themselves, an estimate from the class's average
+
+    @property
+    def extra(self) -> int:
+        return self.in_memory - self.in_worlds
+
+
+KEPT_ALIVE_MIN = 100  # extra objects of one class before it counts; one extra world is enough
+
+
+def kept_alive(h: Heap) -> list[KeptAlive]:
+    """The classes kept alive outside the loaded worlds (after their chunk or world unloaded), biggest first.
+
+    A class counts when memory holds at least twice what the worlds hold and 100 more, or any extra world.
+    """
+    if h.world_objects is None:
+        return []
+    in_memory = {e.cls: e for e in h.entries}
+    out = []
+    for kind, counts in h.world_objects.kinds():
+        for cls, in_worlds in counts.items():
+            e = in_memory.get(cls)
+            if e is None or not e.instances:
+                continue
+            extra = e.instances - in_worlds
+            if extra >= 1 if kind == "world" else extra >= max(KEPT_ALIVE_MIN, in_worlds):
+                out.append(KeptAlive(kind, cls, e.instances, in_worlds, e.size * extra // e.instances))
+    return sorted(out, key=lambda k: -k.size)
+
+
+def kept_alive_section(h: Heap, top_n: int = 25) -> list[str]:
+    wo = h.world_objects
+    if wo is None:
+        if 0 < h.sparknh_data < 2:
+            return ["\n## Kept alive outside the worlds: not recorded (SparkNH before data version 2)"]
+        return []
+    held = [
+        ("tile entities", wo.tile_entities),
+        ("entities", wo.entities),
+        ("chunks", wo.chunks),
+        ("worlds", wo.worlds),
+    ]
+    lines = [
+        "\n## Kept alive outside the worlds (SparkNH counts what the loaded worlds hold, by class)",
+        "The loaded worlds hold " + ", ".join(f"{sum(c.values()):,} {what}" for what, c in held) + ".",
+    ]
+    rows = kept_alive(h)
+    if not rows:
+        lines.append("Memory holds no more of them than that, beyond small differences: no sign of leaked ones.")
+        return lines
+    lines.append(f"{'extra':>9}  {'in memory':>10}  {'in worlds':>9}  {'size':>8}  class  [mod]")
+    for k in rows[:top_n]:
+        owner = heap_owner(k.cls)
+        tag = f"  [{owner}]" if owner not in NOT_MODS else ""
+        lines.append(
+            f"{k.extra:>9,}  {k.in_memory:>10,}  {k.in_worlds:>9,}  {bytes_text(k.size):>8}  {k.cls} ({k.kind}){tag}"
+        )
+    lines.append(
+        "These belong to chunks or worlds that were unloaded but are still referenced, so they can't be freed: a"
+        " leak. Size is the objects themselves; what they hold (a tile entity's network, a chunk's blocks, a whole"
+        " world) comes on top. A heap dump (/spark heapdump) opened in Eclipse MAT shows what holds them (Path to GC"
+        " roots on one of them)."
+    )
+    return lines
+
+
 def heap_report(h: Heap, name: str, top_n: int = 25) -> str:
     total = h.size or 1
     lines = heap_header(h, name)
     objects = sum(e.instances for e in h.entries)
     lines.append(f"Live objects: {objects:,} in {len(h.entries):,} classes, {bytes_text(h.size)}")
     lines += last_hour(h.metrics, 0, h.generated, "the summary", heap_max=h.heap_max)
+    lines += kept_alive_section(h, top_n)
     lines.append(f"\n## Biggest classes (of {len(h.entries):,})")
     lines.append(f"{'size':>8}  {'share':>6}  {'objects':>11}  class  [mod]")
     for e in sorted(h.entries, key=lambda e: -e.size)[:top_n]:

@@ -129,6 +129,12 @@ ran, its minutes, but no threads. `summary` reads it; the call tree commands and
 `/spark heapsummary` reads the same way: the biggest classes in memory and the total per mod. Comparing two shows
 what grew, which is how a leak shows.
 
+- SparkNH (data version 2) also counts what the loaded worlds hold, by class: tile entities, entities, chunks and
+  worlds. **Kept alive outside the worlds** lists the classes with at least twice as many objects in memory as the
+  worlds hold (and 100 more), and any extra world: objects of chunks or worlds that unloaded but are still
+  referenced. That is a leak, visible in a single summary, and the Memory by class tab warns about it too. Server
+  summaries only, and clients on a remote server (in single player the heap holds the integrated server too).
+
 - The earlier of the two is always the start, whichever you load first.
 - If the game restarted between the two, the comparison says so: the differences are then two separate starts,
   not growth.

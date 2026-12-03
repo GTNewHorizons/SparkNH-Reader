@@ -77,7 +77,12 @@ def world_stats() -> bytes:
 
 
 def heap_bytes(
-    entries: list[tuple[str, int, int]], taken: int = 0, up: int = 0, sparknh_data: int = 0, brand: str = "Forge"
+    entries: list[tuple[str, int, int]],
+    taken: int = 0,
+    up: int = 0,
+    sparknh_data: int = 0,
+    brand: str = "Forge",
+    world_objects: bytes = b"",
 ) -> bytes:
     platform = num(1, 0) + blob(2, "Forge") + blob(3, "10.13.4.1614") + blob(4, "1.7.10") + num(7, 2) + blob(8, brand)
     platform += num(1000, sparknh_data) if sparknh_data else b""
@@ -88,7 +93,34 @@ def heap_bytes(
         blob(2, num(1, order) + num(2, count) + num(3, size) + blob(4, cls))
         for order, (cls, count, size) in enumerate(entries)
     )
-    return blob(1, meta) + rows
+    return blob(1, meta) + rows + (blob(1000, world_objects) if world_objects else b"")
+
+
+def world_objects_bytes(*kinds: dict[str, int]) -> bytes:
+    """HeapData.world_objects as SparkNH 2 sends it: tile entities, entities, chunks, worlds, each class -> count."""
+    return b"".join(
+        blob(n, blob(1, cls) + (num(2, count) if count else b""))
+        for n, counts in enumerate(kinds, 1)
+        for cls, count in counts.items()
+    )
+
+
+# A leaking AE2 cable bus (with a level emitter on it) next to a healthy chest; one world too many.
+LEAKY_HEAP = [
+    ("appeng.tile.networking.TileCableBus", 300_574, 24_045_920),
+    ("appeng.parts.automation.PartLevelEmitter", 294_112, 35_293_440),
+    ("net.minecraft.tileentity.TileEntityChest", 2_000, 160_000),
+    ("net.minecraft.entity.item.EntityItem", 150, 30_000),
+    ("net.minecraft.world.chunk.Chunk", 1_163, 148_864),
+    ("net.minecraft.world.WorldServerMulti", 3, 1_200),
+    ("net.minecraft.world.WorldServer", 1, 400),
+]
+LEAKY_WORLD = world_objects_bytes(
+    {"appeng.tile.networking.TileCableBus": 774, "net.minecraft.tileentity.TileEntityChest": 1_990, "a.Unused": 0},
+    {"net.minecraft.entity.item.EntityItem": 20},
+    {"net.minecraft.world.chunk.Chunk": 1_158},
+    {"net.minecraft.world.WorldServer": 1, "net.minecraft.world.WorldServerMulti": 2},
+)
 
 
 START = 1_795_000_000_000
@@ -471,6 +503,36 @@ def test_heap_summary(monkeypatch, tmp_path):
     assert "+89,990" in rows[1] and "[Mod A]" in rows[1] and "+400 B" in rows[2]
     by_mod = growth.split("## By mod")[1]
     assert "-  10 MiB  java" in by_mod and "+   9 MiB  Mod A" in by_mod
+
+
+def test_heap_summary_finds_objects_kept_alive_outside_the_worlds(monkeypatch):
+    monkeypatch.setattr(spark, "mod_packages", lambda: {"appeng": "Applied Energistics 2"})
+    heap = spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=LEAKY_WORLD))
+    assert heap.world_objects is not None and heap.world_objects.tile_entities["a.Unused"] == 0
+    kept = spark.kept_alive(heap)
+    # the cable bus (299,800 extra) and the entities (130 extra, over twice the 20 loaded) leak, and one world;
+    # 10 extra chests and 5 extra chunks are noise
+    assert [(k.kind, k.cls.rsplit(".", 1)[1], k.extra) for k in kept] == [
+        ("tile entity", "TileCableBus", 299_800),
+        ("entity", "EntityItem", 130),
+        ("world", "WorldServerMulti", 1),
+    ]
+    assert kept[0].size == 24_045_920 * 299_800 // 300_574
+    text = spark.heap_report(heap, "leaky")
+    section = text.split("## Kept alive outside the worlds")[1].split("## Biggest classes")[0]
+    assert "The loaded worlds hold 2,764 tile entities, 20 entities, 1,158 chunks, 3 worlds." in section
+    assert "  299,800     300,574        774" in section
+    assert "appeng.tile.networking.TileCableBus (tile entity)  [Applied Energistics 2]" in section
+    assert "WorldServerMulti (world)" in section and "TileEntityChest" not in section
+
+
+def test_heap_summary_without_leaks_or_world_counts():
+    healthy = world_objects_bytes({"appeng.tile.networking.TileCableBus": 300_000})
+    text = spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=healthy)), "ok")
+    assert "no sign of leaked ones" in text
+    assert "Kept alive" not in spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP)), "upstream")
+    text = spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=1)), "old")
+    assert "## Kept alive outside the worlds: not recorded (SparkNH before data version 2)" in text
 
 
 def test_cli_heap_summary_and_compare(tmp_path):
