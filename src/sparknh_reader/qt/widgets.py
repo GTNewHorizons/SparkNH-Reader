@@ -601,7 +601,9 @@ class Timeline(QWidget):
         w = self.windows[i]
         start = self.profile.start if self.profile else 0
         at = spark.span_text(w.start - start) if w.start and start else "?"
-        counts = [f"players {w.players}", f"entities {w.entities}", f"chunks {w.chunks}"]
+        counts = [f"{name} {n if n >= 0 else '?'}" for name, n in (
+            ("players", w.players), ("entities", w.entities), ("chunks", w.chunks),
+        )]  # fmt: skip
         tip = (
             f"Minute {w.id}, at {at}\n"
             f"TPS {w.tps:.1f}, median tick {w.mspt_median:.1f} ms, slowest {w.mspt_max:.0f} ms\n"
@@ -1061,7 +1063,8 @@ class ReportHighlighter(QSyntaxHighlighter):
         c = self.ink_of()
         if text.startswith("#"):
             self.setFormat(0, len(text), self._fmt(c.readable(c.primary), True))
-            self.setCurrentBlockState(1 if "own time" in text.lower() else 0)  # a section of own time shares
+            # a section of own shares: time, allocation or lock waiting
+            self.setCurrentBlockState(1 if re.search(r"\bown\b", text, re.IGNORECASE) else 0)
             return
         self.setCurrentBlockState(max(0, self.previousBlockState()))
         for marker, color in (("[warn]", c.readable(c.warn)), ("[info]", c.muted)):

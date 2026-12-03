@@ -24,11 +24,11 @@ Paste a link or a code and press Enter (or Load), or pick a saved profile from t
 | Call tree | What the thread does, as a tree with a share bar per row. Bold and `[Mod]` mark where a mod's code starts; shares of 5% and more are orange, 10% and more red; the busiest mods have a colour each (the same in every tab); Minecraft, Forge and Java frames are greyed. Type a method and press Enter, or right click a row, for what it calls or who calls it. |
 | Methods, Mods | Sortable, filterable tables of own and total time. Double click a mod to list its methods. |
 | Entities | By type, by world, and every chunk with entities. Double click a chunk to copy a `/tp` to it. |
-| Tile entities | SparkNH reports only: the types and chunks with the most ticking tile entities (updated every tick), GregTech machines and pipes by machine. Double click a chunk to copy a `/tp` to it. |
+| Tile entities | SparkNH reports only: the types and chunks with the most ticking tile entities (updated every tick), GregTech machines and pipes by machine. A chunk a chunk loader forces names the mod (Kept loaded by), here and in the Entities and Chunk loads tabs. Double click a chunk to copy a `/tp` to it. |
 | Forced chunks | SparkNH server reports only: chunks kept loaded by chunk loaders (Forge chunk loading tickets), by mod and world, with how many tickets are for players or on entities, and the chunks themselves (up to 1024). Double click a chunk to copy a `/tp` to it. |
-| Chunk loads | SparkNH profiles only: chunks loaded 4 times or more while the profile ran, with what loaded them and what queued their unloads (sampled: the first method outside Minecraft's and Forge's chunk code; Minecraft's own causes say what they mean). Double click a chunk to copy a `/tp` to it. |
+| Chunk loads | SparkNH profiles only: chunks loaded 4 times or more while the profile ran, with what loaded them and what queued their unloads (sampled: the first method outside Minecraft's and Forge's chunk code; Minecraft's own causes say what they mean), and the loads per world. Double click a chunk to copy a `/tp` to it. |
 | Slow ticks | SparkNH profiles only: the slowest ticks of 50 ms or more (up to 500) on the profile's time line, over bands for its minutes, then each minute's count and the slowest ticks with how long GC paused the game in each. spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row, to show only that minute in every tab. |
-| Memory by class | For a heap summary: every class and the total per mod. **Compare with** another summary to add how much each grew. |
+| Memory by class | For a heap summary: every class and the total per mod, and above them the classes kept alive outside the loaded worlds (SparkNH). **Compare with** another summary to add how much each grew. |
 | Text report | The report itself, which you can walk through with the keys below. |
 
 - **Copy report for an LLM** is always at the top. It copies what the Text report tab shows.
@@ -43,7 +43,7 @@ The letters are the defaults; Settings (⚙) changes them.
 
 | Key | Action |
 |---|---|
-| `Enter`, double click, `t` | On a method: what it calls. On one of the worst minutes: only that minute |
+| `Enter`, double click, `t` | On a method: what it calls. On one of the worst minutes or a slow tick: only that minute |
 | `c` | Who calls the method on the cursor line |
 | `s` | Straight back to the summary |
 | `y` | Copy the report for an LLM |
@@ -132,7 +132,7 @@ what grew, which is how a leak shows.
 - SparkNH (data version 2) also counts what the loaded worlds hold, by class: tile entities, entities, chunks and
   worlds. **Kept alive outside the worlds** lists the classes with at least twice as many objects in memory as the
   worlds hold (and 100 more), and any extra world: objects of chunks or worlds that unloaded but are still
-  referenced. That is a leak, visible in a single summary, and the Memory by class tab warns about it too. Server
+  referenced. That is most likely a leak, visible in a single summary, and the Memory by class tab lists them too. Server
   summaries only, and clients on a remote server (in single player the heap holds the integrated server too).
 
 - The earlier of the two is always the start, whichever you load first.
@@ -150,7 +150,7 @@ what grew, which is how a leak shows.
   - A mixin's suffix stays: `renderWorld$surround`.
 - **Mods:** SparkNH profiles say which mod a class comes from, and which mod's mixin merged a method into another
   class: its `handler$...` frames in Minecraft's classes count for that mod. Upstream spark's don't, so the reader
-  ships a table of package prefixes per mod. A package it doesn't know shows as `<package> (package)`.
+  ships a table of package prefixes per mod. A package it doesn't know shows as `<package>?`.
 - **Own time per mod:** time in libraries (Java, netty, fastutil, guava, LWJGL…) and native code counts for the
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
 - **Waiting:** the main thread's sleep until the next tick (or, on a client, the next frame) is listed as

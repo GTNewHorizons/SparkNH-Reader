@@ -208,6 +208,8 @@ def test_summary_report(profile):
     assert "## Worst minutes" in text and text.index("1     0.0s") < text.index("2    1m00s")
     assert " 55.0%  a.Mod.tick" in text  # own time, 11 of 20 ms
     assert " 80.0%  a.Mod.tick" in text  # total time, 16 of 20
+    by_mod = text.split("### Own time by mod")[1].split("###")[0]
+    assert "; ? marks a mod guessed from the package)" in by_mod and "  a?" in by_mod and "(package)" not in text
     focus = spark.focus_report(profile, "abc", "helper", up=True)
     assert (
         "Matched 1 method(s): a.Mod.helper" in focus
@@ -329,6 +331,15 @@ def test_unnamed_methods_take_later_names_and_keep_mixin_suffixes(monkeypatch):
     assert [f.method for f in p.threads[0].frames[:2]] == ["renderWorld$surround$1", "updateBlocks/func_147456_g"]
     line = " 3.5%  1.1s  WorldServer.updateBlocks/func_147456_g  (own 3.5%)"
     assert spark.method_on_line(line) == "WorldServer.updateBlocks/func_147456_g"  # Enter, t and c still work
+
+
+def test_report_lines_name_their_method_or_minute():
+    for amount in ("1m05s", "12.5s", "12 MiB", "1.2 GiB", "512 KiB", "12 B"):  # times, or bytes when allocating
+        assert spark.method_on_line(f" 12.3% {amount:>8}  [GregTech] Foo.bar  (own 1.0%)") == "Foo.bar"
+    assert spark.method_on_line(" 55.0%  a.Mod.tick") == "a.Mod.tick"
+    assert spark.window_on_line("3   2m00s   1200  20.0        3.1     980   45%") == 3
+    assert spark.window_on_line("    1500 ms  at 1m10s (minute 2)  GC 900 ms") == 2  # a slow tick
+    assert spark.window_on_line("    1500 ms  at 1m10s") is None  # outside every minute
 
 
 def test_methods_merged_by_mixins_count_for_the_mixins_mod(monkeypatch):
@@ -529,8 +540,10 @@ def test_heap_summary_finds_objects_kept_alive_outside_the_worlds(monkeypatch):
 def test_heap_summary_without_leaks_or_world_counts():
     healthy = world_objects_bytes({"appeng.tile.networking.TileCableBus": 300_000})
     text = spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=healthy)), "ok")
-    assert "no sign of leaked ones" in text
+    assert "Memory holds no more of them than that (small differences aside): no sign of a leak." in text
     assert "Kept alive" not in spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP)), "upstream")
+    single = spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2)), "sp")
+    assert "## Kept alive outside the worlds: not counted (single player, or no world loaded)" in single
     text = spark.heap_report(spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=1)), "old")
     assert "## Kept alive outside the worlds: not recorded (SparkNH before data version 2)" in text
 
@@ -762,6 +775,10 @@ def test_chunk_loads():
     assert "; 2 more chunks loaded 4+ times" in text and "x 120 z 120       no cause sampled" in text
     calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats(10))), "abc", None, None)
     assert "A chunk was loaded" not in calm
+    assert "By world (loads/unloads)" not in text  # loads in one world only: the heading says it
+    nether = chunk_load_stats() + blob(6, blob(1, "The End") + num(3, 5) + num(4, 2))
+    two = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=nether)), "abc")
+    assert "By world (loads/unloads): Overworld 145/138, The End 5/2" in two
     quiet = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=num(1, 50) + num(2, 40) + num(4, 4)))
     assert "No chunk was loaded 4 times or more." in spark.summary(quiet, "abc", None, None)
 
@@ -864,9 +881,11 @@ def test_world_save_rhythm():
     p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + num(2, 6000) + num(3, 42) + listed))
     text = spark.summary(p, "abc")
     assert "The long ticks come every 44.9s (6 times, from 39.6s): Minecraft's world save, every 900 ticks." in text
-    assert "see Chunk loads" not in text
+    assert "Writing the changed chunks takes that long" in text and "see Chunk loads" not in text
     both = gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + listed, chunk_loads=churn_with_unloads())
-    assert '(see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' in spark.summary(spark.parse(both), "a")
+    churned = spark.summary(spark.parse(both), "a")
+    assert '(see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' in churned
+    assert "chunk loaders on those chunks stop that churn" in churned and "Writing the changed" not in churned
 
 
 def test_slow_ticks():
@@ -932,6 +951,9 @@ def test_lock_profile():
     text = spark.summary(p, "abc")
     assert "sampling lock waits with async-profiler" in text and "Mode: lock waits" in text
     assert "Server thread: 12.0s waited for locks" in text
+    assert "### Most own lock waiting (waited in the method itself" in text and "### Own lock waiting by mod" in text
+    allocation = spark.summary(spark.parse(gtnh_profile(mode=1)), "abc")
+    assert "### Most total allocation (including what it calls)" in allocation and "own time" not in allocation
     found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
     assert any(f.startswith("The server thread waited 12.0s for locks in 2m00s (10%): ticks stall") for f in found)
     assert not any("headroom" in f for f in found)

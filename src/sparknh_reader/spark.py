@@ -903,9 +903,10 @@ def saved_info(path: Path) -> Saved:
 
 
 # Reading the text reports back: which method or minute a line is about, for the UIs' drill-down.
-_LEAD = re.compile(r"^\s*[\d.]+%\s+(?:\d+h\d\dm|\d+m\d\ds|[\d.]+s|\d+ [MG]B)?\s*")
+_LEAD = re.compile(r"^\s*[\d.]+%\s+(?:\d+h\d\dm|\d+m\d\ds|[\d.]+s|[\d.]+ [KMG]iB|\d+ B)?\s*")  # span or bytes
 _OWN = re.compile(r"\s+\(own [\d.]+%\)$")
 _WINDOW_ROW = re.compile(r"^(\d+)\s+(?:\d+h\d\dm|\d+m\d\ds|[\d.]+s|\?)\s+\d+\s")
+_SLOW_TICK_ROW = re.compile(r"^\s*\d+ ms  at \S+ \(minute (\d+)\)")
 _METHOD = re.compile(r"^[\w$.<>/-]+$")
 _TAG = re.compile(r"^\[[^\]]*\]\s*")  # [Mod] in front of a frame
 RECENT_SAVED = 20  # saved profiles listed
@@ -921,7 +922,8 @@ def method_on_line(line: str) -> str | None:
 
 
 def window_on_line(line: str) -> int | None:
-    m = _WINDOW_ROW.match(line)
+    """The minute a report line is about: a row of the worst minutes, or a slow tick with its minute."""
+    m = _WINDOW_ROW.match(line) or _SLOW_TICK_ROW.match(line)
     return int(m[1]) if m else None
 
 
@@ -1914,6 +1916,12 @@ def causes_text(c: ChurnChunk, sources: dict[str, str] | None, n: int = 3, unloa
     return ", ".join(f"{load_cause_text(cause, sources)} {k}" for cause, k in causes[:n])
 
 
+def chunk_load_worlds(cl: ChunkLoads, top: int = 8) -> str:
+    """ "Overworld 145/138, Nether 12/10": loads and unloads per world, the busiest first; "" for one world or none."""
+    worlds = sorted(((w, n) for w, n in cl.worlds.items() if n[0] or n[1]), key=lambda kv: (-kv[1][0], -kv[1][1]))
+    return ", ".join(f"{w} {n[0]}/{n[1]}" for w, n in worlds[:top]) if len(worlds) > 1 else ""
+
+
 def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
     """SparkNH's chunk load counts: chunks loaded over and over, and what loaded them."""
     cl = p.chunk_loads
@@ -1922,6 +1930,8 @@ def chunk_loads(p: Profile, busiest: int = 8) -> list[str]:
             return ["\n## Chunk loads: not recorded (SparkNH before data version 2)"]
         return []
     lines = [f"\n## Chunk loads {kept_text(p, cl.since)}: {cl.loads} loads, {cl.unloads} unloads"]
+    if worlds := chunk_load_worlds(cl):
+        lines.append(f"By world (loads/unloads): {worlds}")
     if cl.untracked:
         lines.append(f"{cl.untracked} loads not counted per chunk (too many chunks at once: world generation?)")
     if not cl.churning:
@@ -2099,11 +2109,13 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
 def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> list[str]:
     p, t = view.profile, view.thread
     unit = {"allocation": "allocated", "lock": "waited for locks"}.get(p.mode, "sampled")
+    what = {"allocation": "allocation", "lock": "lock waiting"}.get(p.mode, "time")
+    verb = {"allocation": "allocated", "lock": "waited"}.get(p.mode, "spent")
     lines = [f"\n## Thread {t.name}: {amount(p, view.whole)} {unit}, {len(t.frames)} frames"]
-    lines.append("\n### Most own time (spent in the method itself, not in what it calls)")
+    lines.append(f"\n### Most own {what} ({verb} in the method itself, not in what it calls)")
     for key, value in sorted(view.own_by_method().items(), key=lambda kv: -kv[1])[:top_n]:
         lines.append(f"{_pct(value, view.whole)}  {key}")
-    lines.append("\n### Most total time (including what it calls), mods only")
+    lines.append(f"\n### Most total {what} (including what it calls), mods only")
     shown = 0
     for key, value in sorted(view.total_by_method().items(), key=lambda kv: -kv[1]):
         if view.mod(key) in NOT_MODS:
@@ -2112,17 +2124,15 @@ def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> lis
         shown += 1
         if shown >= top_n:
             break
-    lines.append("\n### Own time by mod")
+    lines.append(f"\n### Own {what} by mod")
     lines.append(
         "(native, JVM and library code counts for the nearest mod up the stack, else Minecraft or Forge; mixins"
-        " for the mod that wrote them"
-        + ("" if p.class_sources else "; (package) marks a guess where the pack's table has no entry")
-        + ")"
+        " for the mod that wrote them" + ("" if p.class_sources else "; ? marks a mod guessed from the package") + ")"
     )
     for name, value in sorted(view.own_by_package().items(), key=lambda kv: -kv[1])[:top_n]:
         if value < view.whole * 0.002:
             break
-        lines.append(f"{_pct(value, view.whole)}  {name}")
+        lines.append(f"{_pct(value, view.whole)}  {_mod_name(name)}")
     lines.append(f"\n### Hot call paths (at least {min_pct:g}% of the thread; [Mod] where its code starts)")
     lines += tree_lines(view, callees(view, list(t.roots)), min_pct, max_lines)
     return lines
@@ -2457,12 +2467,15 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
         unloads = any(
             KNOWN_CAUSES.get(cause, "").startswith("world save") for c in churn for cause, _ in c.unload_causes
         )
+        why = (
+            ' It unloads every chunk no player is near, and something loads them again (see Chunk loads: "unloads'
+            ' queued by WorldServer.saveAllChunks"); chunk loaders on those chunks stop that churn'
+            if unloads
+            else " Writing the changed chunks takes that long: a slow disk, many changed chunks, or a mod's save code"
+        )
         warn.append(
             f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from {span_text(saves[0])}):"
-            " Minecraft's world save, every 900 ticks. It writes the changed chunks and unloads every chunk no player"
-            " is near; machines reaching into those load them again"
-            + (' (see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' if unloads else "")
-            + ". Chunk loaders on the edge chunks stop that churn"
+            f" Minecraft's world save, every 900 ticks.{why}"
         )
     if st and st.slow_gc >= 1000 and st.slow_gc >= 0.5 * st.slow_time:
         warn.append(
@@ -2632,6 +2645,8 @@ def kept_alive_section(h: Heap, top_n: int = 25) -> list[str]:
     if wo is None:
         if 0 < h.sparknh_data < 2:
             return ["\n## Kept alive outside the worlds: not recorded (SparkNH before data version 2)"]
+        if h.sparknh_data >= 2:
+            return [f"\n## Kept alive outside the worlds: {NOT_COUNTED}"]
         return []
     lines = [
         "\n## Kept alive outside the worlds (SparkNH counts what the loaded worlds hold, by class)",
@@ -2639,22 +2654,32 @@ def kept_alive_section(h: Heap, top_n: int = 25) -> list[str]:
     ]
     rows = kept_alive(h)
     if not rows:
-        lines.append("Memory holds no more of them than that, beyond small differences: no sign of leaked ones.")
+        lines.append("Memory holds no more of them than that (small differences aside): no sign of a leak.")
         return lines
     lines.append(f"{'extra':>9}  {'in memory':>10}  {'in worlds':>9}  {'size':>8}  class  [mod]")
     for k in rows[:top_n]:
-        owner = heap_owner(k.cls)
-        tag = f"  [{owner}]" if owner not in NOT_MODS else ""
         lines.append(
-            f"{k.extra:>9,}  {k.in_memory:>10,}  {k.in_worlds:>9,}  {bytes_text(k.size):>8}  {k.cls} ({k.kind}){tag}"
+            f"{k.extra:>9,}  {k.in_memory:>10,}  {k.in_worlds:>9,}  {bytes_text(k.size):>8}  {k.cls} ({k.kind})"
+            + _heap_tag(k.cls)
         )
     lines.append(
-        "These belong to chunks or worlds that were unloaded but are still referenced, so they can't be freed: a"
-        " leak. Size is the objects themselves; what they hold (a tile entity's network, a chunk's blocks, a whole"
-        " world) comes on top. A heap dump (/spark heapdump) opened in Eclipse MAT shows what holds them (Path to GC"
-        " roots on one of them)."
+        "These most likely belong to chunks or worlds that unloaded but are still referenced, so they can't be freed:"
+        " a leak. Size counts the objects alone; what they hold (a tile entity's network, a chunk's blocks, a whole"
+        " world) comes on top. To see what holds them, open a heap dump (/spark heapdump) in Eclipse MAT: Path to GC"
+        " roots on one of them."
     )
     return lines
+
+
+# SparkNH 2 counts world objects on servers and on clients connected to one; in single player the heap holds the
+# integrated server's worlds too, which the client can't count.
+NOT_COUNTED = "not counted (single player, or no world loaded)"
+
+
+def _heap_tag(cls: str) -> str:
+    """ "  [Applied Energistics 2]" after a class from a mod, "" for Java, Minecraft and Forge."""
+    owner = heap_owner(cls)
+    return f"  [{_mod_name(owner)}]" if owner not in NOT_MODS else ""
 
 
 def heap_report(h: Heap, name: str, top_n: int = 25) -> str:
@@ -2667,12 +2692,10 @@ def heap_report(h: Heap, name: str, top_n: int = 25) -> str:
     lines.append(f"\n## Biggest classes (of {len(h.entries):,})")
     lines.append(f"{'size':>8}  {'share':>6}  {'objects':>11}  class  [mod]")
     for e in sorted(h.entries, key=lambda e: -e.size)[:top_n]:
-        owner = heap_owner(e.cls)
-        tag = f"  [{owner}]" if owner not in NOT_MODS else ""
-        lines.append(f"{bytes_text(e.size):>8}  {_pct(e.size, total)}  {e.instances:>11,}  {e.cls}{tag}")
+        lines.append(f"{bytes_text(e.size):>8}  {_pct(e.size, total)}  {e.instances:>11,}  {e.cls}{_heap_tag(e.cls)}")
     lines.append("\n## By mod (arrays count for their element type)")
     for owner, (size, count) in sorted(heap_by_owner(h.entries).items(), key=lambda kv: -kv[1][0])[:top_n]:
-        lines.append(f"{bytes_text(size):>8}  {_pct(size, total)}  {count:>11,}  {owner}")
+        lines.append(f"{bytes_text(size):>8}  {_pct(size, total)}  {count:>11,}  {_mod_name(owner)}")
     lines.append(
         "\nbyte[], int[], Object[] and String are shared by everything, so they rarely point at a culprit; a"
         " class from a mod with far more objects than expected does. A leak shows as growth: take a second"
@@ -2699,15 +2722,13 @@ def heap_compare(a: Heap, a_name: str, b: Heap, b_name: str, top_n: int = 25) ->
     for cls, size, count, new in sorted(deltas, key=lambda d: -d[1])[:top_n]:
         if size <= 0:
             break
-        owner = heap_owner(cls)
-        tag = f"  [{owner}]" if owner not in NOT_MODS else ""
         now = bytes_text(new.size) if new else "gone"
-        lines.append(f"{'+' + bytes_text(size):>9}  {count:>+11,}  {now:>8}  {cls}{tag}")
+        lines.append(f"{'+' + bytes_text(size):>9}  {count:>+11,}  {now:>8}  {cls}{_heap_tag(cls)}")
     lines.append("\n## By mod")
     changes = heap_owner_deltas(a, b)
     for owner, (size, _) in sorted(changes.items(), key=lambda kv: -abs(kv[1][0]))[:15]:
         if size:
-            lines.append(f"{'+' if size > 0 else '-'}{bytes_text(abs(size)):>8}  {owner}")
+            lines.append(f"{'+' if size > 0 else '-'}{bytes_text(abs(size)):>8}  {_mod_name(owner)}")
     return "\n".join(lines)
 
 

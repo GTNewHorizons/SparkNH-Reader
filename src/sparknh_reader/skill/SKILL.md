@@ -49,8 +49,8 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
 7. **The last hour** (when present) is spark's metrics every 10 s, also from before the profile: lag the
    profile missed, or memory that keeps growing, shows there. **Slow ticks** (SparkNH profiles) lists the slowest
    ticks with the minute they fell in (use it with `--window`) and the GC pause inside each: a long tick that is
-   mostly GC points at memory settings, not at a mod. Long ticks every 45 s are the world save (every 900 ticks); with chunk
-   churn whose unloads a world save queued, machines at the base's edge reload chunks after each save.
+   mostly GC points at memory settings, not at a mod. Long ticks every 45 s are the world save (every 900 ticks);
+   with chunk churn whose unloads a world save queued, machines at the base's edge reload chunks after each save.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.
 
 A **health report** (`/spark health upload`) has the statistics and the last hour but no threads: only `summary`
@@ -64,9 +64,9 @@ proves a leak (byte[], int[], Object[] and String are everyone's); ask for a sec
 
 SparkNH heap summaries also count what the loaded worlds hold, by class: **Kept alive outside the worlds** lists
 tile entities, entities, chunks and worlds with far more objects in memory than the worlds hold. Those were
-unloaded but are still referenced, which proves a leak from one summary; what they hold (an AE2 grid, a chunk's
+unloaded but are still referenced, which points at a leak from one summary; what they hold (an AE2 grid, a chunk's
 blocks, a whole world) comes on top of their own size. What holds them takes a heap dump (`/spark heapdump`)
-opened in Eclipse MAT (Path to GC roots), or reading the mod's code.
+opened in Eclipse MAT (Path to GC roots), or reading the mod's code. Single-player summaries don't have this count.
 
 ## Reporting back
 

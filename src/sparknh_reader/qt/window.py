@@ -66,6 +66,8 @@ from .widgets import (
 
 SAVED_COLUMNS = ["Profile", "Kind", "Recorded", "Downloaded", ""]
 DELETE_COLUMN = 4  # the cross that deletes a saved file
+TP_HINT = "Double click a chunk: copy a /tp command to it"
+FORCED_COLUMN = "Kept loaded by"  # the mods whose chunk loading tickets force the chunk
 # {calls}, {callers}, {summary} and {copy} are the host's keys for them (keys.ACTIONS).
 HINTS = {
     "overview": "Click a minute in the chart to show only that minute in every tab   {copy}: copy the report for an"
@@ -73,17 +75,13 @@ HINTS = {
     "calls": "{calls}: what the method calls   {callers}: who calls it   right click for more   Esc: whole thread",
     "methods": "Double click: what the method calls   right click: who calls it   type to filter",
     "mods": "Own time: time in the mod's own code, library calls it makes included. Double click: its methods",
-    "entities": "Right click or double click a chunk to copy a /tp command to it",
-    "tiles": "Ticking: updated every tick. Only the busiest types and chunks are recorded   right click or double click"
-    " a chunk to copy a /tp command to it",
-    "loads": "Chunks loaded over and over while the profile ran, with what loaded them and what queued their unloads"
-    " (sampled)   right click or double click a chunk to copy a /tp command to it",
-    "forced": "Chunks kept loaded by chunk loaders (Forge chunk loading tickets), by mod and world   right click or"
-    " double click a chunk to copy a /tp command to it",
+    "entities": TP_HINT,
+    "tiles": f"Ticking: updated every tick; only the busiest types and chunks are recorded   {TP_HINT}",
+    "loads": f"Causes are sampled: not every load has one   {TP_HINT}",
+    "forced": f"Forge chunk loading tickets, by mod and world   {TP_HINT}",
     "ticks": "spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row,"
-    " to see only that minute in every tab (Call tree, Methods...)",
-    "heap": "Compare with a later (or earlier) heap summary to see what grows   Arrays count for their element type"
-    " in the per-mod totals",
+    " to see only that minute in every tab",
+    "heap": "Compare with another heap summary to see what grows   Arrays count for their element type per mod",
     "report": "Enter, double click or {calls} on a method: what it calls   {callers}: who calls it   Enter on a minute:"
     " only that minute   Esc or Backspace: back   {summary}: summary   {copy}: copy for an LLM",
 }
@@ -278,6 +276,11 @@ class CallTree(QTreeView):
         super().keyPressEvent(event)
 
 
+def _forced_item(forced: dict[tuple[str, int, int], list[str]], world: str, x: int, z: int) -> QStandardItem:
+    """The mods whose chunk loading tickets keep a chunk (chunk coordinates) loaded, "" when none does."""
+    return _item(", ".join(dict.fromkeys(forced.get((world, x, z), []))))
+
+
 def _heading(text: str) -> QLabel:
     label = QLabel(text)
     label.setObjectName("title")  # the bigger, bold style of the main window's titles
@@ -309,6 +312,7 @@ class SparkWindow(QWidget):
         self.text = ""
         self.history: list[tuple] = []  # earlier report views, for Esc: (method, up, windows, cursor row)
         self.focus: tuple[str, bool] | None = None  # the call tree tab: (method, callers) or the whole thread
+        self._latest: dict[str, int] = {}  # per kind of background work, the number of its latest call
 
         self.source = QComboBox()
         self.source.setEditable(True)
@@ -492,7 +496,7 @@ class SparkWindow(QWidget):
     def _build_entities(self) -> None:
         self.entity_types = Table(["Entity", "Count"], self.ink)
         self.entity_worlds = Table(["World", "Entities"], self.ink)
-        self.chunks = Table(["Entities", "World", "x", "z", "Most"], self.ink)
+        self.chunks = Table(["Entities", "World", "x", "z", "Most", FORCED_COLUMN], self.ink)
         self.chunks.doubleClicked.connect(lambda index: self._copy_tp(self.chunks.data_at()))
         self.chunks.customContextMenuRequested.connect(self._chunk_menu)
         left = QSplitter(Qt.Orientation.Vertical)
@@ -513,7 +517,7 @@ class SparkWindow(QWidget):
     def _build_tiles(self) -> None:
         self.tile_types = Table(["Type", "Ticking", "All"], self.ink)
         self.tile_worlds = Table(["World", "Ticking", "All"], self.ink)
-        self.tile_chunks = Table(["Ticking", "All", "World", "x", "z", "Most"], self.ink)
+        self.tile_chunks = Table(["Ticking", "All", "World", "x", "z", "Most", FORCED_COLUMN], self.ink)
         self.tile_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.tile_chunks.data_at()))
         self.tile_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.tile_chunks))
         left = QSplitter(Qt.Orientation.Vertical)
@@ -534,7 +538,9 @@ class SparkWindow(QWidget):
     def _build_loads(self) -> None:
         self.load_summary = QLabel()
         self.load_summary.setWordWrap(True)
-        self.load_chunks = Table(["Loads", "Unloads", "World", "x", "z", "Loaded by", "Unloads queued by"], self.ink)
+        self.load_chunks = Table(
+            ["Loads", "Unloads", "World", "x", "z", "Loaded by", "Unloads queued by", FORCED_COLUMN], self.ink
+        )
         self.load_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.load_chunks.data_at()))
         self.load_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.load_chunks))
         page = QWidget()
@@ -575,7 +581,7 @@ class SparkWindow(QWidget):
         self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
         minutes, slowest = QWidget(), QWidget()
         for box, title, table in (
-            (minutes, "Each minute (the slow ticks are counted from the listed ones)", self.tick_minutes),
+            (minutes, "Per minute (counts only the listed slow ticks)", self.tick_minutes),
             (slowest, "The slowest ticks", self.slow_ticks),
         ):
             inner = QVBoxLayout(box)
@@ -615,20 +621,31 @@ class SparkWindow(QWidget):
         self.stop_compare = QPushButton("Stop comparing")
         self.stop_compare.clicked.connect(lambda: self._compared(None))
         self.heap_summary = QLabel()
+        self.heap_summary.setWordWrap(True)
         row = QHBoxLayout()
         row.addWidget(QLabel("Compare with"))
         row.addWidget(self.compare_source, 1)
         row.addWidget(compare)
         row.addWidget(self.stop_compare)
+        self.kept = Table(["Class", "Kind", "Mod", "Extra", "In memory", "In worlds", "Size"], self.ink)
+        self.kept_box = QWidget()
+        inner = QVBoxLayout(self.kept_box)
+        inner.setContentsMargins(0, 0, 0, 0)
+        inner.addWidget(QLabel("Kept alive outside the loaded worlds: more objects in memory than the worlds hold"))
+        inner.addWidget(self.kept, 1)
         split = QSplitter()
         split.addWidget(self.heap_classes)
         split.addWidget(self.heap_mods)
         split.setSizes([800, 400])
+        tables = QSplitter(Qt.Orientation.Vertical)
+        tables.addWidget(self.kept_box)
+        tables.addWidget(split)
+        tables.setSizes([250, 550])
         page = QWidget()
         column = QVBoxLayout(page)
         column.addLayout(row)
         column.addWidget(self.heap_summary)
-        column.addWidget(split, 1)
+        column.addWidget(tables, 1)
         self._add_tab("heap", page, "Memory by class")
 
     def _build_report(self) -> None:
@@ -681,23 +698,40 @@ class SparkWindow(QWidget):
 
     # --- running the spark module off the Qt thread
 
-    def _call(self, fn: Callable[[], object], then: Callable, failed: Callable[[], None] | None = None) -> None:
+    def _call(
+        self, fn: Callable[[], object], then: Callable, failed: Callable[[], None] | None = None,
+        kinds: tuple[str, ...] = (),
+    ) -> None:  # fmt: skip
+        """Run fn off the Qt thread, then `then` with its result on it. The result is dropped once it is stale: when
+        a later call of one of its kinds started, or (unless it is a "load") when another upload was loaded."""
+        for kind in kinds:
+            self._latest[kind] = self._latest.get(kind, 0) + 1
+        ticket = {kind: self._latest[kind] for kind in kinds}
+        upload = None if "load" in kinds else (self.profile, self.heap)
+
+        def current() -> bool:
+            if any(self._latest[kind] != n for kind, n in ticket.items()):
+                return False
+            return upload is None or (upload[0] is self.profile and upload[1] is self.heap)
+
         future = self.host.submit(asyncio.to_thread(fn))
 
         def done(f) -> None:
             if f.cancelled():
                 return
             error = f.exception()
-            if error is None:
-                self.host.post(lambda: then(f.result()))
-                return
 
-            def report() -> None:
+            def finish() -> None:
+                if not current():
+                    return
+                if error is None:
+                    then(f.result())
+                    return
                 self._say(str(error), True)
                 if failed:
                     failed()
 
-            self.host.post(report)
+            self.host.post(finish)
 
         future.add_done_callback(done)
 
@@ -851,7 +885,7 @@ class SparkWindow(QWidget):
                 return upload, name, spark.heap_report(upload, name), None
             return upload, name, spark.summary(upload, name, None, None), digest(upload, None, None)
 
-        self._call(work, self._loaded)
+        self._call(work, self._loaded, kinds=("load",))
 
     def _loaded(self, result: tuple) -> None:
         upload, self.name_, text, found = result
@@ -861,6 +895,7 @@ class SparkWindow(QWidget):
         else:
             self.profile, self.heap = upload, None
         self.thread = self.windows = self.method = None
+        self.digest = None  # the earlier profile's: a heap summary has none, and restyle must not redraw it
         self.up = False
         self.history = []
         self.focus = None
@@ -912,12 +947,12 @@ class SparkWindow(QWidget):
             self._show_digest(found)
 
         self._say("Working...")
-        self._call(work, shown)
+        self._call(work, shown, kinds=("report", "digest"))
 
     def _refresh_digest(self) -> None:
         profile, thread, windows = self.profile, self.thread, self.windows
         if profile is not None:
-            self._call(lambda: digest(profile, thread, windows), self._show_digest)
+            self._call(lambda: digest(profile, thread, windows), self._show_digest, kinds=("digest",))
 
     # --- filling the tabs
 
@@ -1262,6 +1297,7 @@ class SparkWindow(QWidget):
         worlds = [[_item(k), _item(str(v), v, v / top)] for k, v in p.world_entities.items() if v]
         self.entity_worlds.fill(worlds, 1)
         top = max((c.total for c in p.chunks), default=1) or 1
+        forced = spark.forced_lookup(p)
         rows = []
         for c in p.chunks:
             if not c.total:
@@ -1270,7 +1306,9 @@ class SparkWindow(QWidget):
             rows.append([
                 _item(str(c.total), c.total, c.total / top, data=(x, z)),
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(spark.counts_text(c.counts, 4)),
+                _forced_item(forced, c.world, c.x, c.z),
             ])  # fmt: skip
+        self.chunks.setColumnHidden(5, not forced)
         self.chunks.fill(rows, 0, stretch=4)
 
     def _show_tiles(self, p: spark.Profile) -> None:
@@ -1288,6 +1326,7 @@ class SparkWindow(QWidget):
         top = max((n[1] for n in t.worlds.values()), default=1) or 1
         self.tile_worlds.fill([[_item(w), *ratio(n[1], n[0], top)] for w, n in t.worlds.items() if n[0]], 1)
         top = max((c.ticking for c in t.chunks), default=1) or 1
+        forced = spark.forced_lookup(p)
         rows = []
         for c in t.chunks:
             x, z = c.x * 16 + 8, c.z * 16 + 8
@@ -1297,7 +1336,9 @@ class SparkWindow(QWidget):
             rows.append([
                 _item(str(c.ticking), c.ticking, c.ticking / top, data=(x, z)), _item(str(c.total), c.total),
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(most),
+                _forced_item(forced, c.world, c.x, c.z),
             ])  # fmt: skip
+        self.tile_chunks.setColumnHidden(6, not forced)
         self.tile_chunks.fill(rows, 0, stretch=5)
 
     def _show_loads(self, p: spark.Profile) -> None:
@@ -1309,8 +1350,11 @@ class SparkWindow(QWidget):
             text += f" No chunk was loaded {cl.min_loads} times or more."
         if cl.untracked:
             text += f" {cl.untracked} loads weren't counted per chunk (too many chunks at once)."
+        if worlds := spark.chunk_load_worlds(cl):
+            text += f" By world (loads/unloads): {worlds}."
         self.load_summary.setText(text)
         top = max((c.loads for c in cl.chunks), default=1) or 1
+        forced = spark.forced_lookup(p)
         rows = []
         for c in cl.chunks:
             x, z = c.x * 16 + 8, c.z * 16 + 8
@@ -1321,8 +1365,9 @@ class SparkWindow(QWidget):
             rows.append([
                 _item(str(c.loads), c.loads, c.loads / top, data=(x, z)), _item(str(c.unloads), c.unloads),
                 _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
-                _item(unloads, tip=full_unloads),
+                _item(unloads, tip=full_unloads), _forced_item(forced, c.world, c.x, c.z),
             ])  # fmt: skip
+        self.load_chunks.setColumnHidden(7, not forced)
         self.load_chunks.fill(rows, 0, stretch=6, wide=5)
 
     def _show_forced(self, p: spark.Profile) -> None:
@@ -1408,23 +1453,29 @@ class SparkWindow(QWidget):
             return
         self.stop_compare.setVisible(self.other is not None)
         pair = self._pair()
+        kept = spark.kept_alive(h) if pair is None else []
+        self.kept_box.setVisible(bool(kept))
         if pair is not None:
             self._show_growth(*pair)
             return
-        self.heap_summary.setText(f"{spark.bytes_text(h.size)} in {len(h.entries):,} classes")
+        summary = f"{spark.bytes_text(h.size)} in {len(h.entries):,} classes."
         self.heap_summary.setStyleSheet("")
-        if kept := spark.kept_alive(h):
+        if kept:
             leaked = spark.bytes_text(sum(k.size for k in kept))
-            self.heap_summary.setText(
-                f"{self.heap_summary.text()}. {sum(k.extra for k in kept):,} tile entities, entities, chunks or worlds"
-                f" ({leaked} by themselves) are kept alive outside the loaded worlds: a leak, see the Text report tab"
+            summary += (
+                f" {sum(k.extra for k in kept):,} tile entities, entities, chunks or worlds ({leaked}) are kept alive"
+                " outside the loaded worlds: likely a leak, listed below."
             )
             self.heap_summary.setStyleSheet(f"color: {self._warning_color()};")
         elif h.world_objects is not None:
-            self.heap_summary.setText(
-                f"{self.heap_summary.text()}. The loaded worlds hold {spark.world_held_text(h.world_objects)};"
-                " memory holds no more of them: no sign of a leak"
+            summary += (
+                f" The loaded worlds hold {spark.world_held_text(h.world_objects)}; memory holds no more of them:"
+                " no sign of a leak."
             )
+        elif h.sparknh_data >= 2:
+            summary += f" Objects kept alive outside the worlds: {spark.NOT_COUNTED}."
+        self.heap_summary.setText(summary)
+        self._show_kept(kept)
         total = h.size or 1
         top = max((e.size for e in h.entries), default=1) or 1
         rows = [
@@ -1446,6 +1497,21 @@ class SparkWindow(QWidget):
         ]
         self.heap_mods.fill(rows, 2, columns=["Mod", "Objects", "Size"])
 
+    def _show_kept(self, kept: list[spark.KeptAlive]) -> None:
+        top = max((k.size for k in kept), default=1) or 1
+        rows = [
+            [
+                _item(k.cls, data=k.cls), _item(k.kind),
+                _item(owner := spark.heap_owner(k.cls).replace(" (package)", "?"), tip=owner),
+                _item(f"{k.extra:,}", k.extra), _item(f"{k.in_memory:,}", k.in_memory),
+                _item(f"{k.in_worlds:,}", k.in_worlds),
+                _item(spark.bytes_text(k.size), k.size, k.size / top, tip="The extra objects, not what they hold"),
+            ]
+            for k in kept
+        ]  # fmt: skip
+        self.kept.fill(rows, 6)
+        self.kept.cap(2, 180)
+
     def _show_growth(self, a: tuple[spark.Heap, str], b: tuple[spark.Heap, str]) -> None:
         """Both summaries side by side: what each class and mod holds now, and how much it grew."""
         (ha, na), (hb, nb) = a, b
@@ -1461,7 +1527,6 @@ class SparkWindow(QWidget):
         else:
             self.heap_summary.setText(summary + "What keeps growing is what leaks; one change alone can be noise.")
             self.heap_summary.setStyleSheet("")
-        self.heap_summary.setWordWrap(True)
 
         def signed(n: int, text: str) -> str:
             return ("+" if n > 0 else "-" if n < 0 else "") + text
@@ -1516,7 +1581,7 @@ class SparkWindow(QWidget):
         index = self.compare_source.findText(text)
         source = self.compare_source.itemData(index) if index >= 0 else text
         self._say("Loading the heap summary to compare with...")
-        self._call(lambda: spark.load_heap(source), self._compared)
+        self._call(lambda: spark.load_heap(source), self._compared, kinds=("compare",))
 
     def _compared(self, other: tuple[spark.Heap, str] | None) -> None:
         """Start comparing with other, or stop (None); the report follows."""
@@ -1527,7 +1592,7 @@ class SparkWindow(QWidget):
         self.history.clear()
         self.method = None
         self._show_heap()
-        self._call(self._view(), lambda text: self._put(text, 0))
+        self._call(self._view(), lambda text: self._put(text, 0), kinds=("report",))
 
     # --- the call tree tab
 
@@ -1688,7 +1753,7 @@ class SparkWindow(QWidget):
         def failed() -> None:
             self.method, self.up, self.windows, _ = before
 
-        self._call(self._view(), shown, failed)
+        self._call(self._view(), shown, failed, kinds=("report",))
 
     def _enable_report_buttons(self) -> None:
         self.back_button.setEnabled(bool(self.history))
@@ -1699,7 +1764,7 @@ class SparkWindow(QWidget):
             return
         windows = self.windows
         self.method, self.up, self.windows, row = self.history.pop()
-        self._call(self._view(), lambda text: self._put(text, row))
+        self._call(self._view(), lambda text: self._put(text, row), kinds=("report",))
         if self.windows != windows:
             self._refresh_digest()
 
@@ -1709,7 +1774,7 @@ class SparkWindow(QWidget):
             return
         self.history.clear()
         self.method = None
-        self._call(self._view(), lambda text: self._put(text, 0))
+        self._call(self._view(), lambda text: self._put(text, 0), kinds=("report",))
 
     def dig(self) -> None:
         if self.profile is None:

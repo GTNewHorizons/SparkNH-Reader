@@ -257,11 +257,14 @@ def test_spark_chunk_loads_tab(open_window, monkeypatch):
 
 
 def test_spark_forced_chunks_tab(open_window, monkeypatch):
-    from test_spark import forced_stats, gtnh_profile
+    from test_spark import forced_stats, gtnh_profile, tile_stats
 
     from sparknh_reader import spark
 
-    loaded = [(spark.parse(gtnh_profile(sparknh_data=2, forced=forced_stats())), "abc")]
+    loaded = [
+        (spark.parse(gtnh_profile(sparknh_data=2, forced=forced_stats(), tiles=tile_stats())), "abc"),
+        (spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats())), "free"),
+    ]
     monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
     sw = open_window()
     try:
@@ -269,12 +272,17 @@ def test_spark_forced_chunks_tab(open_window, monkeypatch):
         sw.load()
         wait_for(lambda: sw.digest is not None)
         assert sw.tabs.isTabVisible(sw.tab_keys.index("forced"))
+        assert sw.tile_chunks.proxy.index(0, 6).data() == "gregtech" and not sw.tile_chunks.isColumnHidden(6)
         assert "1200 chunks kept loaded by 3 chunk loading tickets" in sw.forced_summary.text()
         assert "3 of them are listed" in sw.forced_summary.text() and sw.forced_list.proxy.rowCount() == 3
         assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "gregtech"
         assert sw.forced_list.proxy.rowCount() == 3
         sw.show_tab("forced")
         sw.grab()
+        sw.digest = None
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        assert sw.tile_chunks.isColumnHidden(6)  # nothing forced: no column for it
     finally:
         sw.close()
 
@@ -408,7 +416,11 @@ def test_spark_warns_about_objects_kept_alive_outside_the_worlds(open_window, mo
         sw.load()
         wait_for(lambda: sw.heap is not None)
         assert "299,931 tile entities, entities, chunks or worlds" in sw.heap_summary.text()
+        assert "likely a leak, listed below" in sw.heap_summary.text()
         assert "## Kept alive outside the worlds" in sw.text
+        assert sw.kept_box.isVisibleTo(sw) and sw.kept.proxy.rowCount() == 3
+        top = [sw.kept.proxy.index(0, c).data() for c in (0, 1, 3)]
+        assert top == ["appeng.tile.networking.TileCableBus", "tile entity", "299,800"]
     finally:
         sw.close()
 
@@ -428,6 +440,48 @@ def test_spark_heap_tab_says_when_nothing_is_kept_alive(open_window, monkeypatch
         wait_for(lambda: sw.heap is not None)
         text = sw.heap_summary.text()
         assert "The loaded worlds hold 300,000 tile entities, 0 entities, 0 chunks, 0 worlds" in text
-        assert "no sign of a leak" in text
+        assert "no sign of a leak" in text and not sw.kept_box.isVisibleTo(sw)
+    finally:
+        sw.close()
+
+
+def test_spark_heap_tab_says_when_world_objects_were_not_counted(open_window, monkeypatch):
+    from test_spark import LEAKY_HEAP, heap_bytes, profile_bytes
+
+    from sparknh_reader import spark
+
+    loaded = [(spark.parse(profile_bytes()), "abc"), (spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2)), "sp")]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        sw.load()
+        wait_for(lambda: sw.heap is not None)
+        assert sw.digest is None  # the profile's tabs are gone: a theme change redraws the heap summary
+        assert "not counted (single player, or no world loaded)" in sw.heap_summary.text()
+        sw.restyle()
+        assert "not counted" in sw.heap_summary.text()
+    finally:
+        sw.close()
+
+
+def test_spark_drops_stale_results(open_window):
+    from sparknh_reader import spark
+
+    sw = open_window()
+    got = []
+    try:
+        sw._call(lambda: time.sleep(0.3) or "older", got.append, kinds=("report",))
+        sw._call(lambda: "newer", got.append, kinds=("report",))
+        wait_for(lambda: got == ["newer"])
+        sw._call(lambda: time.sleep(0.3) or "other upload", got.append)
+        sw.heap = spark.Heap()  # loaded meanwhile
+        sw._call(lambda: "this upload", got.append)
+        wait_for(lambda: got[-1] == "this upload")
+        time.sleep(0.4)
+        QApplication.processEvents()
+        assert got == ["newer", "this upload"]
     finally:
         sw.close()

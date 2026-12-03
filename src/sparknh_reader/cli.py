@@ -21,7 +21,9 @@ reports = typer.Typer(
     no_args_is_help=True,
 )
 
-Source = Annotated[str, typer.Argument(help="spark.lucko.me link, its code, or a .sparkprofile file.")]
+Source = Annotated[
+    str, typer.Argument(help="spark.lucko.me link, its code, or a .sparkprofile, .sparkheap or .sparkhealth file.")
+]
 Method = Annotated[str, typer.Argument(help="Part of Class.method, any case, e.g. makeCrater.")]
 ThreadOpt = Annotated[
     str | None, typer.Option("--thread", help="Thread name (part of it); default: the server thread.")
