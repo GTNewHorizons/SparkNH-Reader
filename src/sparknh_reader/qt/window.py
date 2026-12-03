@@ -1420,6 +1420,11 @@ class SparkWindow(QWidget):
                 f" ({leaked} by themselves) are kept alive outside the loaded worlds: a leak, see the Text report tab"
             )
             self.heap_summary.setStyleSheet(f"color: {self._warning_color()};")
+        elif h.world_objects is not None:
+            self.heap_summary.setText(
+                f"{self.heap_summary.text()}. The loaded worlds hold {spark.world_held_text(h.world_objects)};"
+                " memory holds no more of them: no sign of a leak"
+            )
         total = h.size or 1
         top = max((e.size for e in h.entries), default=1) or 1
         rows = [

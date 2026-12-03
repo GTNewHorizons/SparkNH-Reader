@@ -411,3 +411,23 @@ def test_spark_warns_about_objects_kept_alive_outside_the_worlds(open_window, mo
         assert "## Kept alive outside the worlds" in sw.text
     finally:
         sw.close()
+
+
+def test_spark_heap_tab_says_when_nothing_is_kept_alive(open_window, monkeypatch):
+    from test_spark import LEAKY_HEAP, heap_bytes, world_objects_bytes
+
+    from sparknh_reader import spark
+
+    healthy = world_objects_bytes({"appeng.tile.networking.TileCableBus": 300_000})
+    heap = spark.parse_heap(heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=healthy))
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: (heap, "Clean1234"))
+    sw = open_window()
+    try:
+        sw.source.setEditText("Clean1234")
+        sw.load()
+        wait_for(lambda: sw.heap is not None)
+        text = sw.heap_summary.text()
+        assert "The loaded worlds hold 300,000 tile entities, 0 entities, 0 chunks, 0 worlds" in text
+        assert "no sign of a leak" in text
+    finally:
+        sw.close()

@@ -2616,21 +2616,26 @@ def kept_alive(h: Heap) -> list[KeptAlive]:
     return sorted(out, key=lambda k: -k.size)
 
 
-def kept_alive_section(h: Heap, top_n: int = 25) -> list[str]:
-    wo = h.world_objects
-    if wo is None:
-        if 0 < h.sparknh_data < 2:
-            return ["\n## Kept alive outside the worlds: not recorded (SparkNH before data version 2)"]
-        return []
+def world_held_text(wo: WorldObjects) -> str:
+    """ "126,828 tile entities, 118 entities, 3,132 chunks, 56 worlds": what the loaded worlds hold."""
     held = [
         ("tile entities", wo.tile_entities),
         ("entities", wo.entities),
         ("chunks", wo.chunks),
         ("worlds", wo.worlds),
     ]
+    return ", ".join(f"{sum(c.values()):,} {what}" for what, c in held)
+
+
+def kept_alive_section(h: Heap, top_n: int = 25) -> list[str]:
+    wo = h.world_objects
+    if wo is None:
+        if 0 < h.sparknh_data < 2:
+            return ["\n## Kept alive outside the worlds: not recorded (SparkNH before data version 2)"]
+        return []
     lines = [
         "\n## Kept alive outside the worlds (SparkNH counts what the loaded worlds hold, by class)",
-        "The loaded worlds hold " + ", ".join(f"{sum(c.values()):,} {what}" for what, c in held) + ".",
+        f"The loaded worlds hold {world_held_text(wo)}.",
     ]
     rows = kept_alive(h)
     if not rows:
