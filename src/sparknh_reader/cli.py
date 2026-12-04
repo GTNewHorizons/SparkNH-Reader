@@ -32,6 +32,9 @@ WindowOpt = Annotated[
     list[int] | None, typer.Option("--window", help="Only this minute (id from the summary); repeatable.")
 ]
 RefreshOpt = Annotated[bool, typer.Option("--refresh", help="Download again instead of using the saved copy.")]
+FoldOpt = Annotated[
+    bool, typer.Option("--fold/--no-fold", help="Fold a method that calls itself 3+ calls deep into one line.")
+]
 
 
 def _profile(source: str, refresh: bool, loader: Callable = spark.load_profile) -> tuple:
@@ -59,13 +62,14 @@ def spark_summary(
     min_pct: Annotated[float, typer.Option("--min", help="Hide call paths under this % of the thread.")] = 1.0,
     lines: Annotated[int, typer.Option("--lines", help="Most call path lines.")] = 60,
     refresh: RefreshOpt = False,
+    fold: FoldOpt = True,
 ) -> None:
     """Server stats, the worst minutes, entities, and where the time goes; for a heap summary, what fills memory."""
     upload, name = _profile(source, refresh, spark.load)
     if isinstance(upload, spark.Heap):
         _emit(lambda: spark.heap_report(upload, name, max(top, 25)))
     else:
-        _emit(lambda: spark.summary(upload, name, thread, window, top, min_pct, lines))
+        _emit(lambda: spark.summary(upload, name, thread, window, top, min_pct, lines, fold))
 
 
 @reports.command("tree")
@@ -77,10 +81,11 @@ def spark_tree(
     min_pct: Annotated[float, typer.Option("--min", help="Hide branches under this % of the thread.")] = 0.5,
     lines: Annotated[int, typer.Option("--lines", help="Most lines.")] = 80,
     refresh: RefreshOpt = False,
+    fold: FoldOpt = True,
 ) -> None:
     """What a method calls and where its time goes, all its call sites merged."""
     profile, name = _profile(source, refresh)
-    _emit(lambda: spark.focus_report(profile, name, method, False, thread, window, min_pct, lines))
+    _emit(lambda: spark.focus_report(profile, name, method, False, thread, window, min_pct, lines, fold))
 
 
 @reports.command("callers")
@@ -92,10 +97,11 @@ def spark_callers(
     min_pct: Annotated[float, typer.Option("--min", help="Hide branches under this % of the thread.")] = 0.5,
     lines: Annotated[int, typer.Option("--lines", help="Most lines.")] = 80,
     refresh: RefreshOpt = False,
+    fold: FoldOpt = True,
 ) -> None:
     """Who calls a method, weighted by the time spent in it."""
     profile, name = _profile(source, refresh)
-    _emit(lambda: spark.focus_report(profile, name, method, True, thread, window, min_pct, lines))
+    _emit(lambda: spark.focus_report(profile, name, method, True, thread, window, min_pct, lines, fold))
 
 
 @reports.command("compare")

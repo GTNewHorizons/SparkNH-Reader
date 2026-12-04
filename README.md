@@ -56,6 +56,7 @@ Windows, `~/.config/sparknh-reader` on Linux, `~/Library/Application Support/spa
 theme = "nord"        # a Textual theme name (textual-dark, nord, dracula, gruvbox, ...), or "system"
 font_size = 12        # points
 check_updates = false # don't look for a newer version at start
+fold_recursion = false # show each call of a deep recursion on its own row (folded into one by default)
 [keys]
 spark_callers = "k"   # an action id from src/sparknh_reader/keys.py -> its letter
 ```

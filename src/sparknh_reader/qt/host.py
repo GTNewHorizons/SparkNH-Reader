@@ -2,6 +2,9 @@
 
 Optional: `open_settings(window)`. A host that has it gets a ⚙ button next to Load that calls it; after changing
 the theme or text size it calls `window.restyle()`. A host with settings of its own leaves it out.
+
+Optional: `fold_recursion() -> bool`, read each time a call tree or report is made: False shows each call of a deep
+recursion on its own row; left out, they are folded. After changing it, the host calls `window.refold()`.
 """
 
 import concurrent.futures

@@ -83,7 +83,9 @@ def test_settings_save_and_load_back(tmp_path):
     from sparknh_reader.qt import settings as config
 
     path = tmp_path / "sub" / "config.toml"
-    wanted = config.Settings(theme="dracula", font_size=14, keys={"spark_callers": "k", "spark_copy": '"'})
+    wanted = config.Settings(
+        theme="dracula", font_size=14, keys={"spark_callers": "k", "spark_copy": '"'}, fold_recursion=False
+    )
     config.save_settings(path, wanted)
     assert config.load_settings(path) == (wanted, [])
     config.save_settings(path, config.Settings())
@@ -138,14 +140,19 @@ def test_the_cog_applies_and_saves_the_settings(tmp_path, monkeypatch):
             opened.append(dialog)
             dialog.theme.setCurrentIndex(dialog.theme.findData("gruvbox"))
             dialog.letters["spark_copy"].setText("p")
+            dialog.fold_recursion.setChecked(False)
             return desktop.QDialog.DialogCode.Accepted
 
         monkeypatch.setattr(desktop.SettingsDialog, "exec", exec_)
+        refolded = []
+        monkeypatch.setattr(window, "refold", lambda: refolded.append(window.fold()))
         window.settings_button.click()
+        assert refolded == [False]  # the call trees again, recursion unfolded
         assert len(opened) == 1 and host.theme_name == "gruvbox" and host.key_letters()["spark_copy"] == "p"
         assert window.ink().fg == QApplication.palette().text().color()  # painted with the new palette
         assert "(p)" in window.copy_button.text()
         assert 'theme = "gruvbox"' in path.read_text(encoding="utf-8")
+        assert "fold_recursion = false" in path.read_text(encoding="utf-8")
     finally:
         window.close()
         host.loop.stop()

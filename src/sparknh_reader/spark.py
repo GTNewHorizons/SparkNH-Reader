@@ -1415,7 +1415,7 @@ def recursion_note(node: Merged) -> str:
     return f" (recursion folded: calls itself {node.recursion} deep)" if node.recursion else ""
 
 
-def callees(view: View, starts: list[int]) -> Merged:
+def callees(view: View, starts: list[int], fold: bool = True) -> Merged:
     frames = view.thread.frames
     top = Merged("")
 
@@ -1428,10 +1428,10 @@ def callees(view: View, starts: list[int]) -> Merged:
     for i in starts:
         add(top.child(frames[i].key), i)
     top.total = sum(n.total for n in top.children.values())
-    return fold_recursion(top)
+    return fold_recursion(top) if fold else top
 
 
-def callers(view: View, starts: list[int]) -> Merged:
+def callers(view: View, starts: list[int], fold: bool = True) -> Merged:
     frames = view.thread.frames
     top = Merged("")
     for i in starts:
@@ -1444,7 +1444,7 @@ def callers(view: View, starts: list[int]) -> Merged:
             node.total += weight
             p = view.parent[p]
     top.total = sum(n.total for n in top.children.values())
-    return fold_recursion(top)
+    return fold_recursion(top) if fold else top
 
 
 # --- report --------------------------------------------------------------------------------------------
@@ -2180,7 +2180,7 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
     return lines
 
 
-def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> list[str]:
+def thread_report(view: View, top_n: int, min_pct: float, max_lines: int, fold: bool = True) -> list[str]:
     p, t = view.profile, view.thread
     unit = {"allocation": "allocated", "lock": "waited for locks"}.get(p.mode, "sampled")
     what = {"allocation": "allocation", "lock": "lock waiting"}.get(p.mode, "time")
@@ -2208,7 +2208,7 @@ def thread_report(view: View, top_n: int, min_pct: float, max_lines: int) -> lis
             break
         lines.append(f"{_pct(value, view.whole)}  {_mod_name(name)}")
     lines.append(f"\n### Hot call paths (at least {min_pct:g}% of the thread; [Mod] where its code starts)")
-    lines += tree_lines(view, callees(view, list(t.roots)), min_pct, max_lines)
+    lines += tree_lines(view, callees(view, list(t.roots), fold), min_pct, max_lines)
     return lines
 
 
@@ -2582,7 +2582,7 @@ def findings_lines(found: list[Finding]) -> list[str]:
 
 def summary(
     p: Profile, name: str, thread: str | None = None, windows: list[int] | None = None, top_n: int = 15,
-    min_pct: float = 1.0, max_lines: int = 60,
+    min_pct: float = 1.0, max_lines: int = 60, fold: bool = True,
 ) -> str:  # fmt: skip
     if p.health:
         hour = last_hour(p.metrics, 0, p.end, "the report", p.client, p.heap_max)
@@ -2601,7 +2601,7 @@ def summary(
         lines.append(f"\nThreads: {listed}")
     if windows:
         lines.append(f"\nOnly window(s) {', '.join(map(str, windows))} below.")
-    lines += thread_report(view, top_n, min_pct, max_lines)
+    lines += thread_report(view, top_n, min_pct, max_lines, fold)
     lines.append(
         "\nNext: `tree SRC METHOD` for what a method calls, `callers SRC METHOD` for who calls it,"
         " --window ID for one minute, --thread NAME for another thread."
@@ -2611,14 +2611,14 @@ def summary(
 
 def focus_report(
     p: Profile, name: str, method: str, up: bool, thread: str | None = None, windows: list[int] | None = None,
-    min_pct: float = 0.5, max_lines: int = 80,
+    min_pct: float = 0.5, max_lines: int = 80, fold: bool = True,
 ) -> str:  # fmt: skip
     view = View(p, pick_thread(p, thread), windows)
     starts = view.matches(method)
     if not starts:
         raise ProfileError(f"no frame matching {method!r} in thread {view.thread.name}")
     keys = sorted({view.thread.frames[i].key for i in starts})
-    tree = (callers if up else callees)(view, starts)
+    tree = (callers if up else callees)(view, starts, fold)
     what = "Who calls" if up else "What is called by"
     lines = [f"# {what} {method!r} in {name}, thread {view.thread.name}"]
     lines.append(f"Matched {len(keys)} method(s): {', '.join(keys[:6])}{' ...' if len(keys) > 6 else ''}")

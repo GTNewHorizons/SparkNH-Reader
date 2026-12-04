@@ -53,9 +53,9 @@ def test_spark_window(open_window, monkeypatch):
 
     asked = []
     monkeypatch.setattr(spark, "load", lambda source, refresh=False: (spark.parse(profile_bytes()), "abc"))
-    monkeypatch.setattr(spark, "summary", lambda p, name, thread, windows, *a: "summary\n  12.5%  1.2s  a.B.tick")
+    monkeypatch.setattr(spark, "summary", lambda p, name, thread, windows, *a, **k: "summary\n  12.5%  1.2s  a.B.tick")
     monkeypatch.setattr(
-        spark, "focus_report", lambda p, name, method, up, *a: asked.append((method, up)) or f"report of {method}"
+        spark, "focus_report", lambda p, name, method, up, *a, **k: asked.append((method, up)) or f"report of {method}"
     )
     sw = open_window()
     try:
@@ -90,8 +90,8 @@ def test_spark_keys_come_from_settings(open_window, monkeypatch):
 
     asked = []
     monkeypatch.setattr(spark, "load", lambda source, refresh=False: (spark.parse(profile_bytes()), "abc"))
-    monkeypatch.setattr(spark, "summary", lambda p, name, thread, windows, *a: "summary\n  12.5%  1.2s  a.B.tick")
-    monkeypatch.setattr(spark, "focus_report", lambda p, name, method, up, *a: asked.append(up) or "report")
+    monkeypatch.setattr(spark, "summary", lambda p, name, thread, windows, *a, **k: "summary\n  12.5%  1.2s  a.B.tick")
+    monkeypatch.setattr(spark, "focus_report", lambda p, name, method, up, *a, **k: asked.append(up) or "report")
     sw = open_window()
     sw.host.settings.keys["spark_callers"] = "K"
     try:

@@ -109,6 +109,9 @@ class StandaloneHost:
     def key_letters(self) -> dict[str, str]:
         return spark_keys.letters(self.settings.keys)
 
+    def fold_recursion(self) -> bool:
+        return self.settings.fold_recursion
+
     def icon(self) -> QIcon:
         return self._icon
 
@@ -170,10 +173,13 @@ class StandaloneHost:
 
     def apply(self, settings: Settings, window: SparkWindow) -> None:
         """Use the settings from now on, in the open window too, and save them."""
+        refold = settings.fold_recursion != self.settings.fold_recursion
         self.settings = settings
         self.theme_name = themes.theme_name(settings.theme)
         themes.apply(QApplication.instance(), self.theme_name, settings.font_size)
         window.restyle()
+        if refold:
+            window.refold()
         try:
             save_settings(self.settings_path, settings)
         except OSError as e:

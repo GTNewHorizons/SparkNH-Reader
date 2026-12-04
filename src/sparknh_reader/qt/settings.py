@@ -5,6 +5,7 @@ The file is in the user's config folder, all of it optional:
     theme = "nord"        # a Textual theme name, or "system" for Qt's own colours
     font_size = 12        # points; 0 or left out: the default
     check_updates = false # don't look for a newer version at start (it does, at most once a day)
+    fold_recursion = false # show each call of a deep recursion on its own row
     [keys]
     spark_calls = "t"     # an action id from sparknh_reader.keys -> its letter
 
@@ -51,6 +52,7 @@ class Settings:
     font_size: int = 0  # 0: the theme module's default
     keys: dict[str, str] = field(default_factory=dict)
     check_updates: bool = True  # at start, at most once a day
+    fold_recursion: bool = True  # a method calling itself 3+ calls deep is one row in call trees
 
 
 def load_settings(path: Path) -> tuple[Settings, list[str]]:
@@ -73,11 +75,12 @@ def load_settings(path: Path) -> tuple[Settings, list[str]]:
         settings.font_size = size
     else:
         problems.append(f"font_size: {size!r} is not a number of points")
-    check = data.get("check_updates", True)
-    if isinstance(check, bool):
-        settings.check_updates = check
-    else:
-        problems.append(f"check_updates: {check!r} is not true or false")
+    for name in ("check_updates", "fold_recursion"):
+        value = data.get(name, True)
+        if isinstance(value, bool):
+            setattr(settings, name, value)
+        else:
+            problems.append(f"{name}: {value!r} is not true or false")
     keys = data.get("keys", {})
     known = {a.id for a in spark_keys.ACTIONS}
     for action, letter in keys.items() if isinstance(keys, dict) else ():
@@ -99,6 +102,8 @@ def save_settings(path: Path, settings: Settings) -> None:
         lines.append(f"font_size = {settings.font_size}")
     if not settings.check_updates:
         lines.append("check_updates = false")
+    if not settings.fold_recursion:
+        lines.append("fold_recursion = false")
     if settings.keys:
         lines += ["", "[keys]", *(f"{action} = {json.dumps(k)}" for action, k in sorted(settings.keys.items()))]
     path.parent.mkdir(parents=True, exist_ok=True)
@@ -145,6 +150,10 @@ class SettingsDialog(QDialog):
         form = QFormLayout(look)
         form.addRow("Theme", self.theme)
         form.addRow("Text size", self.font_size)
+        self.fold_recursion = QCheckBox("Fold a method that calls itself 3 or more calls deep into one row")
+        self.fold_recursion.setToolTip("In call trees and reports; off, each call of a recursion gets its own row")
+        self.fold_recursion.setChecked(settings.fold_recursion)
+        form.addRow("Call trees", self.fold_recursion)
 
         self.letters: dict[str, QLineEdit] = {}
         keys = QGroupBox("Keys")
@@ -293,4 +302,5 @@ class SettingsDialog(QDialog):
             font_size=self.font_size.value(),
             keys=keys,
             check_updates=self.check_updates.isChecked(),
+            fold_recursion=self.fold_recursion.isChecked(),
         )

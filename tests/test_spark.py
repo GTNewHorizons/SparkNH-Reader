@@ -294,6 +294,8 @@ def test_cli_needs_no_checkouts(tmp_path):
     assert res.output.startswith("# spark profile lag")
     res = runner.invoke(app, [*base, "callers", str(file), "helper", "--window", "1"])
     assert res.exit_code == 0 and "Only" not in res.output and "Mod.helper" in res.output
+    res = runner.invoke(app, [*base, "tree", str(file), "tick", "--no-fold"])
+    assert res.exit_code == 0 and "Mod.tick" in res.output
     res = runner.invoke(app, [*base, "tree", str(file), "nope"])
     assert res.exit_code == 1
 

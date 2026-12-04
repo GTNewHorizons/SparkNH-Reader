@@ -106,7 +106,7 @@ class Digest:
     mod_slots: dict[str, int] = field(default_factory=dict)  # the busiest mods' colours: mod -> SERIES slot
 
 
-def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> Digest:
+def digest(p: spark.Profile, thread: str | None, windows: list[int] | None, fold: bool = True) -> Digest:
     if not p.threads:
         return Digest(None, spark.findings(p, None), {}, [], [], None)
     view = spark.View(p, spark.pick_thread(p, thread), windows)
@@ -130,7 +130,7 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None) -> D
             top[owner] = (key, mine)
     by_mod = sorted(view.own_by_package().items(), key=lambda kv: -kv[1])
     mods = [(m, v, top.get(m, ("", 0))[0]) for m, v in by_mod if v > 0]
-    tree = spark.callees(view, list(view.thread.roots))
+    tree = spark.callees(view, list(view.thread.roots), fold)
     busiest = [m for m, _, _ in mods if m not in spark.NOT_MODS][: len(MOD_SLOTS)]
     slots = {m: i for i, m in enumerate(busiest)}
     return Digest(view, spark.findings(p, view), spark.tick_parts(view), methods, mods, tree, slots)
@@ -950,12 +950,13 @@ class SparkWindow(QWidget):
         if not source:
             return
         self._say("Loading...")
+        fold = self.fold()
 
         def work() -> tuple:
             upload, name = spark.load(source, refresh)
             if isinstance(upload, spark.Heap):
                 return upload, name, spark.heap_report(upload, name), None
-            return upload, name, spark.summary(upload, name, None, None), digest(upload, None, None)
+            return upload, name, spark.summary(upload, name, None, None, fold=fold), digest(upload, None, None, fold)
 
         self._call(work, self._loaded, kinds=("load",))
 
@@ -1008,10 +1009,10 @@ class SparkWindow(QWidget):
         for key, value in changes.items():
             setattr(self, key, value)
         self.method, self.up, self.history = None, False, []
-        profile, name, thread, windows = self.profile, self.name_, self.thread, self.windows
+        profile, name, thread, windows, fold = self.profile, self.name_, self.thread, self.windows, self.fold()
 
         def work() -> tuple:
-            return spark.summary(profile, name, thread, windows), digest(profile, thread, windows)
+            return spark.summary(profile, name, thread, windows, fold=fold), digest(profile, thread, windows, fold)
 
         def shown(result: tuple) -> None:
             text, found = result
@@ -1022,9 +1023,20 @@ class SparkWindow(QWidget):
         self._call(work, shown, kinds=("report", "digest"))
 
     def _refresh_digest(self) -> None:
-        profile, thread, windows = self.profile, self.thread, self.windows
+        profile, thread, windows, fold = self.profile, self.thread, self.windows, self.fold()
         if profile is not None:
-            self._call(lambda: digest(profile, thread, windows), self._show_digest, kinds=("digest",))
+            self._call(lambda: digest(profile, thread, windows, fold), self._show_digest, kinds=("digest",))
+
+    def fold(self) -> bool:
+        """Whether call trees fold deep recursion, as the host says (folded when it doesn't say)."""
+        ask = getattr(self.host, "fold_recursion", None)
+        return bool(ask()) if ask is not None else True
+
+    def refold(self) -> None:
+        """The call tree and the report again, after the host changed whether recursion is folded."""
+        if self.profile is not None and self.heap is None:
+            self._refresh_digest()
+            self._call(self._view(), lambda text: self._put(text, 0), kinds=("report",))
 
     # --- filling the tabs
 
@@ -1682,7 +1694,7 @@ class SparkWindow(QWidget):
             if not starts:
                 self._say(f"No method matching {method!r} in {view.thread.name}", True)
                 return
-            top = (spark.callers if up else spark.callees)(view, starts)
+            top = (spark.callers if up else spark.callees)(view, starts, self.fold())
             keys = sorted({view.thread.frames[i].key for i in starts})
             what = "Who calls" if up else "What is called by"
             more = f" and {len(keys) - 1} more" if len(keys) > 1 else ""
@@ -1755,10 +1767,10 @@ class SparkWindow(QWidget):
         menu.exec(where)
 
     def _copy_focus(self, method: str, up: bool) -> None:
-        p, name, thread, windows = self.profile, self.name_, self.thread, self.windows
+        p, name, thread, windows, fold = self.profile, self.name_, self.thread, self.windows, self.fold()
         if p is not None:
             self._call(
-                lambda: spark.focus_report(p, name, method, up, thread, windows),
+                lambda: spark.focus_report(p, name, method, up, thread, windows, fold=fold),
                 lambda text: self._copy(text, f"Copied {text.count(chr(10)) + 1} lines"),
             )
 
@@ -1794,9 +1806,10 @@ class SparkWindow(QWidget):
             heap = self.heap
             return lambda: spark.heap_report(heap, name)
         profile = self.profile
+        fold = self.fold()
         if method is None:
-            return lambda: spark.summary(profile, name, thread, windows)
-        return lambda: spark.focus_report(profile, name, method, up, thread, windows)
+            return lambda: spark.summary(profile, name, thread, windows, fold=fold)
+        return lambda: spark.focus_report(profile, name, method, up, thread, windows, fold=fold)
 
     def _put(self, text: str, row: int) -> None:
         self.text = text
