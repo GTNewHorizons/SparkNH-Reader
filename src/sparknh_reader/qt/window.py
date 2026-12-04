@@ -5,6 +5,7 @@ The text report is the one `sparknh-reader summary` prints, read line by line wi
 """
 
 import asyncio
+from collections import defaultdict
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
@@ -75,10 +76,11 @@ HINTS = {
     "calls": "{calls}: what the method calls   {callers}: who calls it   right click for more   Esc: whole thread",
     "methods": "Double click: what the method calls   right click: who calls it   type to filter",
     "mods": "Own time: time in the mod's own code, library calls it makes included. Double click: its methods",
-    "entities": TP_HINT,
-    "tiles": f"Ticking: updated every tick; only the busiest types and chunks are recorded   {TP_HINT}",
+    "entities": f"Click a type or a world: only its chunks (click it again: all)   {TP_HINT}",
+    "tiles": "Ticking: updated every tick; only the busiest types and chunks are recorded   Click a type or a world:"
+    f" only its chunks   {TP_HINT}",
     "loads": f"Causes are sampled: not every load has one   {TP_HINT}",
-    "forced": f"Forge chunk loading tickets, by mod and world   {TP_HINT}",
+    "forced": f"Forge chunk loading tickets   Click a mod's row: only its chunks (click it again: all)   {TP_HINT}",
     "ticks": "spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row,"
     " to see only that minute in every tab",
     "heap": "Compare with another heap summary to see what grows   Arrays count for their element type per mod",
@@ -136,6 +138,25 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None, fold
     return Digest(view, spark.findings(p, view), spark.tick_parts(view), methods, mods, tree, slots)
 
 
+TAGS_ROLE = Qt.ItemDataRole.UserRole + 20  # a row's tags (kind, value), first cell: what a Breakdown filters on
+
+
+def _tagged(row: list[QStandardItem], *tags: tuple[str, str]) -> list[QStandardItem]:
+    row[0].setData(frozenset(tags), TAGS_ROLE)
+    return row
+
+
+def _level(value: float, warn: float, bad: float) -> float | None:
+    """A count as the heat the delegate colours: orange from warn, red from bad, plain below."""
+    return 0.10 if value >= bad else 0.05 if value >= warn else None
+
+
+def _world_slots(weights: dict[str, float]) -> dict[str, int]:
+    """The busiest worlds' colours (as mods get theirs), the same in every table of a tab."""
+    busiest = sorted((w for w, v in weights.items() if v), key=lambda w: -weights[w])[: len(MOD_SLOTS)]
+    return {w: i for i, w in enumerate(busiest)}
+
+
 def _item(
     text: str, sort: object = None, bar: float | None = None, data: object = None, tip: str = "",
     heat: float | None = None, slot: int | None = None, muted: bool = False,
@@ -161,6 +182,30 @@ def _item(
     return item
 
 
+class TagFilter(QSortFilterProxyModel):
+    """The text filter, and rows whose first cell's TAGS_ROLE holds every tag `required` asks for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.required: frozenset = frozenset()
+
+    def require(self, tags: frozenset) -> None:
+        if hasattr(self, "beginFilterChange"):  # Qt 6.9 and later; invalidateFilter is deprecated there
+            self.beginFilterChange()
+            self.required = tags
+            self.endFilterChange(QSortFilterProxyModel.Direction.Rows)
+        else:
+            self.required = tags
+            self.invalidateFilter()
+
+    def filterAcceptsRow(self, row: int, parent) -> bool:  # type: ignore[override]
+        if self.required:
+            tags = self.sourceModel().index(row, 0, parent).data(TAGS_ROLE) or frozenset()
+            if not self.required <= tags:
+                return False
+        return super().filterAcceptsRow(row, parent)
+
+
 class Table(QTableView):
     """A sortable, filterable table of QStandardItems, numbers sorted as numbers."""
 
@@ -168,7 +213,7 @@ class Table(QTableView):
         super().__init__()
         self.model_ = QStandardItemModel(0, len(columns))
         self.model_.setHorizontalHeaderLabels(columns)
-        self.proxy = QSortFilterProxyModel()
+        self.proxy = TagFilter()
         self.proxy.setSourceModel(self.model_)
         self.proxy.setSortRole(SORT_ROLE)
         self.proxy.setFilterKeyColumn(-1)
@@ -220,6 +265,98 @@ class Table(QTableView):
     def data_at(self, row: int | None = None) -> object:
         index = self.currentIndex() if row is None else self.proxy.index(row, 0)
         return self.proxy.index(index.row(), 0).data(Qt.ItemDataRole.UserRole) if index.isValid() else None
+
+
+class Breakdown(QWidget):
+    """A tab of chunks: a summary line, titled summary tables on the left (as tall as each other), the chunks on the
+    right. A click on a summary row shows only the chunks with its tags; a second click, or Show all, shows all."""
+
+    def __init__(self, sides: list[tuple[str, Table]], chunks: Table, title: str) -> None:
+        super().__init__()
+        self.sides, self.chunks, self.title = sides, chunks, title
+        self.picked: dict[int, frozenset] = {}  # side -> the tags of its picked row
+        self.summary = QLabel()
+        self.summary.setWordWrap(True)
+        self.summary.hide()
+        left = QSplitter(Qt.Orientation.Vertical)
+        for n, (heading, table) in enumerate(sides):
+            left.addWidget(self._section(_heading_small(heading), table))
+            left.setStretchFactor(n, 1)
+            table.clicked.connect(lambda index, n=n: self._pick(n, index))
+        self.heading = _heading_small(title)
+        self.show_all = QPushButton("Show all")
+        self.show_all.clicked.connect(self.clear)
+        self.show_all.hide()
+        bar = QHBoxLayout()
+        bar.setContentsMargins(0, 0, 0, 0)
+        bar.addWidget(self.heading, 1)
+        bar.addWidget(self.show_all)
+        right = self._section(bar, chunks)
+        split = QSplitter()
+        split.addWidget(left)
+        split.addWidget(right)
+        split.setStretchFactor(0, 2)
+        split.setStretchFactor(1, 3)
+        split.setSizes([480, 720])
+        column = QVBoxLayout(self)
+        column.setContentsMargins(0, 0, 0, 0)
+        column.addWidget(self.summary)
+        column.addWidget(split, 1)
+
+    @staticmethod
+    def _section(top: "QWidget | QHBoxLayout", table: Table) -> QWidget:
+        box = QWidget()
+        column = QVBoxLayout(box)
+        column.setContentsMargins(0, 4, 0, 0)
+        column.setSpacing(4)
+        if isinstance(top, QHBoxLayout):
+            column.addLayout(top)
+        else:
+            column.addWidget(top)
+        column.addWidget(table, 1)
+        return box
+
+    def say(self, text: str) -> None:
+        self.summary.setText(text)
+        self.summary.setVisible(bool(text))
+
+    def clear(self) -> None:
+        """All chunks again (after a fill, or Show all)."""
+        self.picked.clear()
+        for _, table in self.sides:
+            table.clearSelection()
+        self._apply()
+
+    def _pick(self, side: int, index) -> None:
+        tags = index.siblingAtColumn(0).data(TAGS_ROLE)
+        if not tags:
+            return
+        if self.picked.get(side) == tags:
+            del self.picked[side]
+            self.sides[side][1].clearSelection()
+        else:
+            self.picked[side] = tags
+        self._apply()
+
+    def _apply(self) -> None:
+        required = frozenset().union(*self.picked.values())
+        self.chunks.proxy.require(required)
+        if not required:
+            self.heading.setText(self.title)
+            self.show_all.hide()
+            return
+        names = " · ".join(value for tags in self.picked.values() for _, value in sorted(tags))
+        shown, listed = self.chunks.proxy.rowCount(), self.chunks.model_.rowCount()
+        self.heading.setText(f"{self.title}: {names} ({shown} of {listed})")
+        self.show_all.show()
+
+
+def _heading_small(text: str) -> QLabel:
+    label = QLabel(text)
+    font = label.font()
+    font.setBold(True)
+    label.setFont(font)
+    return label
 
 
 class Report(QPlainTextEdit):
@@ -575,20 +712,12 @@ class SparkWindow(QWidget):
         self.chunks = Table(["Entities", "World", "x", "z", "Most", FORCED_COLUMN], self.ink)
         self.chunks.doubleClicked.connect(lambda index: self._copy_tp(self.chunks.data_at()))
         self.chunks.customContextMenuRequested.connect(self._chunk_menu)
-        left = QSplitter(Qt.Orientation.Vertical)
-        left.addWidget(self.entity_types)
-        left.addWidget(self.entity_worlds)
-        left.setSizes([600, 200])
-        right = QWidget()
-        column = QVBoxLayout(right)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(QLabel("Busiest chunks (block coordinates of the chunk centre)"))
-        column.addWidget(self.chunks, 1)
-        split = QSplitter()
-        split.addWidget(left)
-        split.addWidget(right)
-        split.setSizes([400, 800])
-        self._add_tab("entities", split, "Entities")
+        self.entity_page = Breakdown(
+            [("By type", self.entity_types), ("By world", self.entity_worlds)],
+            self.chunks,
+            "Busiest chunks (block coordinates of the centre)",
+        )
+        self._add_tab("entities", self.entity_page, "Entities")
 
     def _build_tiles(self) -> None:
         self.tile_types = Table(["Type", "Ticking", "All"], self.ink)
@@ -596,20 +725,12 @@ class SparkWindow(QWidget):
         self.tile_chunks = Table(["Ticking", "All", "World", "x", "z", "Most", FORCED_COLUMN], self.ink)
         self.tile_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.tile_chunks.data_at()))
         self.tile_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.tile_chunks))
-        left = QSplitter(Qt.Orientation.Vertical)
-        left.addWidget(self.tile_types)
-        left.addWidget(self.tile_worlds)
-        left.setSizes([600, 200])
-        right = QWidget()
-        column = QVBoxLayout(right)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(QLabel("Busiest chunks: the most ticking, then the fullest (block coordinates of the centre)"))
-        column.addWidget(self.tile_chunks, 1)
-        split = QSplitter()
-        split.addWidget(left)
-        split.addWidget(right)
-        split.setSizes([500, 700])
-        self._add_tab("tiles", split, "Tile entities")
+        self.tile_page = Breakdown(
+            [("By type", self.tile_types), ("By world", self.tile_worlds)],
+            self.tile_chunks,
+            "Busiest chunks: the most ticking, then the fullest",
+        )
+        self._add_tab("tiles", self.tile_page, "Tile entities")
 
     def _build_loads(self) -> None:
         self.load_summary = QLabel()
@@ -627,22 +748,13 @@ class SparkWindow(QWidget):
         self._add_tab("loads", page, "Chunk loads")
 
     def _build_forced(self) -> None:
-        self.forced_summary = QLabel()
-        self.forced_summary.setWordWrap(True)
         self.forced_mods = Table(["Mod", "World", "Chunks", "Tickets", "For players", "On entities"], self.ink)
         self.forced_list = Table(["World", "x", "z", "Kept loaded by"], self.ink)
         self.forced_list.doubleClicked.connect(lambda index: self._copy_tp(self.forced_list.data_at()))
         self.forced_list.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.forced_list))
-        split = QSplitter()
-        split.addWidget(self.forced_mods)
-        split.addWidget(self.forced_list)
-        split.setSizes([600, 600])
-        page = QWidget()
-        column = QVBoxLayout(page)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(self.forced_summary)
-        column.addWidget(split, 1)
-        self._add_tab("forced", page, "Forced chunks")
+        self.forced_page = Breakdown([("Tickets by mod and world", self.forced_mods)], self.forced_list, "Chunks")
+        self.forced_summary = self.forced_page.summary
+        self._add_tab("forced", self.forced_page, "Forced chunks")
 
     def _build_ticks(self) -> None:
         self.tick_summary = QLabel()
@@ -1379,10 +1491,16 @@ class SparkWindow(QWidget):
         self.mods.fill(rows, 1, stretch=2)
 
     def _show_entities(self, p: spark.Profile) -> None:
+        slots = _world_slots(p.world_entities)
         top = max(p.entity_counts.values(), default=1)
-        self.entity_types.fill([[_item(k), _item(str(v), v, v / top)] for k, v in p.entity_counts.items()], 1)
+        types = [_tagged([_item(k), _item(str(v), v, v / top)], ("type", k)) for k, v in p.entity_counts.items()]
+        self.entity_types.fill(types, 1)
         top = max(p.world_entities.values(), default=1) or 1
-        worlds = [[_item(k), _item(str(v), v, v / top)] for k, v in p.world_entities.items() if v]
+        worlds = [
+            _tagged([_item(k, slot=slots.get(k)), _item(str(v), v, v / top)], ("world", k))
+            for k, v in p.world_entities.items()
+            if v
+        ]
         self.entity_worlds.fill(worlds, 1)
         top = max((c.total for c in p.chunks), default=1) or 1
         forced = spark.forced_lookup(p)
@@ -1391,13 +1509,18 @@ class SparkWindow(QWidget):
             if not c.total:
                 continue
             x, z = c.x * 16 + 8, c.z * 16 + 8
-            rows.append([
-                _item(str(c.total), c.total, c.total / top, data=(x, z)),
-                _item(c.world), _item(str(x), x), _item(str(z), z), _item(spark.counts_text(c.counts, 4)),
+            rows.append(_tagged([
+                _item(str(c.total), c.total, c.total / top, data=(x, z), heat=_level(c.total, 50, 200)),
+                _item(c.world, slot=slots.get(c.world)), _item(str(x), x), _item(str(z), z),
+                _item(spark.counts_text(c.counts, 4), tip=spark.counts_text(c.counts, 99).replace(", ", "\n")),
                 _forced_item(forced, c.world, c.x, c.z),
-            ])  # fmt: skip
+            ], ("world", c.world), *(("type", k) for k in c.counts)))  # fmt: skip
         self.chunks.setColumnHidden(5, not forced)
         self.chunks.fill(rows, 0, stretch=4)
+        self.chunks.cap(5, 160)
+        total, listed = sum(p.entity_counts.values()), len(rows)
+        self.entity_page.say(f"{total:,} entities in {len(worlds)} worlds; the {listed} busiest chunks are listed.")
+        self.entity_page.clear()
 
     def _show_tiles(self, p: spark.Profile) -> None:
         t = p.tiles or spark.TileEntities()
@@ -1405,29 +1528,45 @@ class SparkWindow(QWidget):
         def ratio(ticking: int, total: int, top: int) -> list[QStandardItem]:
             return [_item(str(ticking), ticking, ticking / top), _item(str(total), total)]
 
+        slots = _world_slots({w: n[1] for w, n in t.worlds.items()})
         top = max((x.ticking for x in t.types), default=1) or 1
         rows = []
         for x in t.types:
             name = spark.tile_type_text(x.name, p.class_sources)
-            rows.append([_item(name, tip=x.name), *ratio(x.ticking, x.total, top)])
+            rows.append(_tagged([_item(name, tip=x.name), *ratio(x.ticking, x.total, top)], ("type", name)))
         self.tile_types.fill(rows, 1)
         top = max((n[1] for n in t.worlds.values()), default=1) or 1
-        self.tile_worlds.fill([[_item(w), *ratio(n[1], n[0], top)] for w, n in t.worlds.items() if n[0]], 1)
+        worlds = [
+            _tagged([_item(w, slot=slots.get(w)), *ratio(n[1], n[0], top)], ("world", w))
+            for w, n in t.worlds.items()
+            if n[0]
+        ]
+        self.tile_worlds.fill(worlds, 1)
         top = max((c.ticking for c in t.chunks), default=1) or 1
         forced = spark.forced_lookup(p)
         rows = []
+        warn = spark.TICKING_TILES_IN_A_CHUNK
         for c in t.chunks:
             x, z = c.x * 16 + 8, c.z * 16 + 8
-            most = ", ".join(
-                f"{spark.tile_type_text(y.name, p.class_sources)} {y.ticking}/{y.total}" for y in c.types[:4]
-            )
-            rows.append([
-                _item(str(c.ticking), c.ticking, c.ticking / top, data=(x, z)), _item(str(c.total), c.total),
-                _item(c.world), _item(str(x), x), _item(str(z), z), _item(most),
+            names = [spark.tile_type_text(y.name, p.class_sources) for y in c.types]
+            parts = [f"{n} {y.ticking}/{y.total}" for n, y in zip(names, c.types, strict=True)]
+            most = ", ".join(parts[:3]) + (f", +{len(parts) - 3} more" if len(parts) > 3 else "")
+            heat = _level(c.ticking, warn / 2, warn)
+            first = _item(str(c.ticking), c.ticking, c.ticking / top, data=(x, z), heat=heat)
+            rows.append(_tagged([
+                first, _item(str(c.total), c.total),
+                _item(c.world, slot=slots.get(c.world)), _item(str(x), x), _item(str(z), z),
+                _item(most, tip="ticking/all\n" + "\n".join(parts)),
                 _forced_item(forced, c.world, c.x, c.z),
-            ])  # fmt: skip
+            ], ("world", c.world), *(("type", n) for n in names)))  # fmt: skip
         self.tile_chunks.setColumnHidden(6, not forced)
         self.tile_chunks.fill(rows, 0, stretch=5)
+        self.tile_chunks.cap(6, 160)
+        self.tile_page.say(
+            f"{t.ticking:,} of {t.total:,} tile entities tick, in {len(worlds)} worlds; the {len(rows)} busiest chunks"
+            " are listed (a chunk lists its biggest types only)."
+        )
+        self.tile_page.clear()
 
     def _show_loads(self, p: spark.Profile) -> None:
         cl = p.chunk_loads or spark.ChunkLoads()
@@ -1463,27 +1602,35 @@ class SparkWindow(QWidget):
         text = f"{fc.chunks} chunks kept loaded by {fc.tickets} chunk loading tickets."
         listed = len(fc.by_chunk())
         if listed < fc.chunks:
-            text += f" {listed} of them are listed on the right (SparkNH's limit)."
-        self.forced_summary.setText(text)
+            text += f" {listed} of them are listed (SparkNH's limit)."
+        self.forced_page.say(text)
+        weights: dict[str, float] = defaultdict(float)
+        for e in fc.entries:
+            weights[e.world] += e.chunks
+        slots = _world_slots(weights)
         top = max((e.chunks for e in fc.entries), default=1) or 1
         self.forced_mods.fill(
             [
-                [
-                    _item(e.mod), _item(e.world), _item(str(e.chunks), e.chunks, e.chunks / top),
-                    _item(str(e.tickets), e.tickets), _item(str(e.player_tickets), e.player_tickets),
-                    _item(str(e.entity_tickets), e.entity_tickets),
-                ]
+                _tagged([
+                    _item(e.mod), _item(e.world, slot=slots.get(e.world)),
+                    _item(str(e.chunks), e.chunks, e.chunks / top), _item(str(e.tickets), e.tickets),
+                    _item(str(e.player_tickets), e.player_tickets), _item(str(e.entity_tickets), e.entity_tickets),
+                ], ("mod", e.mod), ("world", e.world))
                 for e in fc.entries
             ],
             2,
         )  # fmt: skip
+        self.forced_mods.setColumnHidden(4, not any(e.player_tickets for e in fc.entries))
+        self.forced_mods.setColumnHidden(5, not any(e.entity_tickets for e in fc.entries))
         rows = []
         for (world, cx, cz), mods in fc.by_chunk().items():
             x, z = cx * 16 + 8, cz * 16 + 8
-            rows.append([
-                _item(world, data=(x, z)), _item(str(x), x), _item(str(z), z), _item(", ".join(dict.fromkeys(mods))),
-            ])  # fmt: skip
+            rows.append(_tagged([
+                _item(world, data=(x, z), slot=slots.get(world)), _item(str(x), x), _item(str(z), z),
+                _item(", ".join(dict.fromkeys(mods))),
+            ], ("world", world), *(("mod", m) for m in mods)))  # fmt: skip
         self.forced_list.fill(rows, 0, stretch=3)
+        self.forced_page.clear()
 
     def _show_ticks(self, p: spark.Profile) -> None:
         st = p.slow_ticks or spark.SlowTicks()

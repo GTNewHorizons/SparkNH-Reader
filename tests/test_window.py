@@ -218,6 +218,10 @@ def test_spark_tile_entities_tab(open_window, monkeypatch):
         assert sw.tile_types.proxy.index(0, 0).data() == "gregtech:pipe.fluid.steel"
         assert sw.tile_types.proxy.index(0, 1).data() == "1200"
         assert sw.tile_worlds.proxy.rowCount() == 2 and sw.tile_chunks.proxy.rowCount() == 2
+        sw.tile_page._pick(1, sw.tile_worlds.proxy.index(1, 0))  # the world with fewer: only its chunk
+        assert sw.tile_chunks.proxy.rowCount() == 1
+        sw.tile_page.clear()
+        assert sw.tile_chunks.proxy.rowCount() == 2 and not sw.tile_page.show_all.isVisibleTo(sw.tile_page)
         sw._copy_tp(sw.tile_chunks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
         assert QApplication.clipboard().text() == "/tp 56 ~ -24"
         sw.show_tab("tiles")
@@ -277,6 +281,13 @@ def test_spark_forced_chunks_tab(open_window, monkeypatch):
         assert "3 of them are listed" in sw.forced_summary.text() and sw.forced_list.proxy.rowCount() == 3
         assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "gregtech"
         assert sw.forced_list.proxy.rowCount() == 3
+        assert sw.forced_mods.isColumnHidden(5) and not sw.forced_mods.isColumnHidden(4)  # no ticket on an entity
+        page, row = sw.forced_page, sw.forced_mods.proxy.index(0, 0)
+        page._pick(0, row)  # gregtech in the Overworld: only its chunks
+        assert sw.forced_list.proxy.rowCount() == 2 and "gregtech" in page.heading.text()
+        assert page.show_all.isVisibleTo(page)
+        page._pick(0, row)  # again: all
+        assert sw.forced_list.proxy.rowCount() == 3 and page.heading.text() == "Chunks"
         sw.show_tab("forced")
         sw.grab()
         sw.digest = None

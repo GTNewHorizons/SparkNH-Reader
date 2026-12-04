@@ -869,7 +869,7 @@ def test_forced_chunks():
     assert "## Forced chunks: 1200 chunks kept loaded by 3 chunk loading tickets" in text
     assert "  1199      2  gregtech       Overworld" in text
     assert "     1      1  ChickenChunks  Nether (1 for players)" in text
-    assert "1200 chunks kept loaded by chunk loaders, most by gregtech (1199 in Overworld)" in text
+    assert "[info] 1200 chunks kept loaded by chunk loaders, most by gregtech (1199 in Overworld)\n" in text
     assert (
         "ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200) [kept loaded" in text
     )

@@ -836,6 +836,7 @@ class BarDelegate(QStyledItemDelegate):
 
     def sizeHint(self, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> QSize:
         size = super().sizeHint(option, index)
+        size.setWidth(size.width() + 6)  # the Windows 11 style pads text more when painting: it would be cut short
         if index.data(BAR_ROLE) is not None:
             size.setWidth(size.width() + self.BAR + 10)
         badge = index.data(FOLDED_ROLE)

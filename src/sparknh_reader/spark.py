@@ -2776,11 +2776,8 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
         warn.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most}){note}")
     fc = p.forced
     if fc and fc.chunks >= FORCED_CHUNKS and fc.entries:
-        e = fc.entries[0]
-        warn.append(
-            f"{fc.chunks} chunks kept loaded by chunk loaders, most by {e.mod} ({e.chunks} in {e.world}):"
-            " they tick all the time, players nearby or not"
-        )
+        e = fc.entries[0]  # expected on a GTNH server: a note, not a problem
+        info.append(f"{fc.chunks} chunks kept loaded by chunk loaders, most by {e.mod} ({e.chunks} in {e.world})")
     return [Finding("warn", t) for t in warn] + [Finding("info", t) for t in info]
 
 
