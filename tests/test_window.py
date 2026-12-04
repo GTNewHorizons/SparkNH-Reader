@@ -252,6 +252,15 @@ def test_spark_chunk_loads_tab(open_window, monkeypatch):
         assert sw.load_chunks.proxy.rowCount() == 2 and sw.load_chunks.proxy.index(0, 0).data() == "120"
         assert "PartStorageBus.onNeighborChanged" in sw.load_chunks.proxy.index(0, 5).data()
         assert sw.load_chunks.proxy.index(0, 6).data() == ""  # no unload cause sampled
+        assert sw.load_chunks.isColumnHidden(7)  # nothing forced
+        assert sw.load_worlds.proxy.rowCount() == 2  # the Nether too: a chunk there, though its totals are 0
+        causes, page = sw.load_causes, sw.load_page
+        assert causes.proxy.rowCount() == 2 and "PartStorageBus" in causes.proxy.index(0, 0).data()
+        assert causes.proxy.index(0, 1).data() == "90"
+        page._pick(1, causes.proxy.index(0, 0))  # only the chunks it loaded
+        assert sw.load_chunks.proxy.rowCount() == 1 and "(1 of 2)" in page.heading.text()
+        page.clear()
+        assert sw.load_chunks.proxy.rowCount() == 2
         sw._copy_tp(sw.load_chunks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
         assert QApplication.clipboard().text() == "/tp 56 ~ -24"
         sw.show_tab("loads")
@@ -321,6 +330,9 @@ def test_spark_slow_ticks_tab(open_window, monkeypatch):
         assert len(sw.tick_chart.ticks) == 2 and sw.tick_chart.bands
         sw.show_tab("ticks")
         sw.grab()
+        for table in (sw.slow_ticks, sw.tick_minutes):  # the columns share out the width: no gap at the right
+            width = table.horizontalHeader().length()
+            assert width >= table.viewport().width() and width >= sum(table._spread.values())
         sw._tick_minute(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
         wait_for(lambda: sw.windows == [2] and sw.tick_chart.selected == {2})
         sw.tick_chart.picked.emit(None)

@@ -79,7 +79,7 @@ HINTS = {
     "entities": f"Click a type or a world: only its chunks (click it again: all)   {TP_HINT}",
     "tiles": "Ticking: updated every tick; only the busiest types and chunks are recorded   Click a type or a world:"
     f" only its chunks   {TP_HINT}",
-    "loads": f"Causes are sampled: not every load has one   {TP_HINT}",
+    "loads": f"Causes are sampled: not every load has one   Click a world or a cause: only its chunks   {TP_HINT}",
     "forced": f"Forge chunk loading tickets   Click a mod's row: only its chunks (click it again: all)   {TP_HINT}",
     "ticks": "spark keeps call trees per minute, not per tick: click a minute in the chart, or double click a row,"
     " to see only that minute in every tab",
@@ -231,6 +231,8 @@ class Table(QTableView):
         self.verticalHeader().setDefaultSectionSize(self.fontMetrics().height() + 8)
         self.horizontalHeader().setHighlightSections(False)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self._spread: dict[int, int] = {}  # column -> its width before sharing out the rest, when spread
+        self._flex: list[int] = []
 
     def fill(
         self, rows: list[list[QStandardItem]], sort_column: int, stretch: int = 0, wide: int = -1,
@@ -238,6 +240,7 @@ class Table(QTableView):
     ) -> None:  # fmt: skip
         """`stretch` takes the width left; `wide` starts wide but can be sized by hand (long method names).
         `columns` replaces the headers (and their number)."""
+        self._spread = {}
         self.setSortingEnabled(False)
         self.model_.removeRows(0, self.model_.rowCount())
         if columns is not None:
@@ -256,6 +259,38 @@ class Table(QTableView):
         if wide >= 0 and not self.isColumnHidden(wide):
             self.setColumnWidth(wide, max(320, min(self.sizeHintForColumn(wide) + 16, self.width() // 2)))
 
+    def spread(self, flex: dict[int, int] | None = None, caps: dict[int, int] | None = None) -> None:
+        """Columns as wide as their content (or their cap), the width left shared out: among the `flex` columns if
+        given (column -> the width it keeps, its text elided below its content), else among all. Narrower than that,
+        the table scrolls sideways. Kept up on resize until the next fill."""
+        header, flex, caps = self.horizontalHeader(), flex or {}, caps or {}
+        self._flex = [c for c in flex if not self.isColumnHidden(c)]
+        self._spread = {}
+        for c in range(self.model_.columnCount()):
+            if self.isColumnHidden(c):
+                continue
+            width = max(self.sizeHintForColumn(c), header.sectionSizeHint(c))
+            self._spread[c] = min(width, caps.get(c, width), flex.get(c, width))
+            header.setSectionResizeMode(c, QHeaderView.ResizeMode.Interactive)
+            if self.model_.rowCount():  # headers aligned as their numbers are, not centred over a wide column
+                align = self.model_.item(0, c).textAlignment() | Qt.AlignmentFlag.AlignVCenter
+                self.model_.setHeaderData(c, Qt.Orientation.Horizontal, align, Qt.ItemDataRole.TextAlignmentRole)
+        self._respread()
+
+    def _respread(self) -> None:
+        if not self._spread:
+            return
+        share = self._flex or list(self._spread)
+        left = max(0, self.viewport().width() - sum(self._spread.values()))
+        for c, width in self._spread.items():
+            more = left // len(share) + (left % len(share) if c == share[-1] else 0) if c in share else 0
+            self.setColumnWidth(c, width + more)
+
+    def viewportEvent(self, event) -> bool:  # type: ignore[override]
+        if event.type() == QEvent.Type.Resize:
+            self._respread()
+        return super().viewportEvent(event)
+
     def cap(self, column: int, width: int) -> None:
         """Keep a column from growing past width (its text elided, the tooltip says it whole)."""
         if self.sizeHintForColumn(column) > width:
@@ -271,7 +306,7 @@ class Breakdown(QWidget):
     """A tab of chunks: a summary line, titled summary tables on the left (as tall as each other), the chunks on the
     right. A click on a summary row shows only the chunks with its tags; a second click, or Show all, shows all."""
 
-    def __init__(self, sides: list[tuple[str, Table]], chunks: Table, title: str) -> None:
+    def __init__(self, sides: list[tuple[str, Table]], chunks: Table, title: str, split: tuple[int, int] = (2, 3)):
         super().__init__()
         self.sides, self.chunks, self.title = sides, chunks, title
         self.picked: dict[int, frozenset] = {}  # side -> the tags of its picked row
@@ -292,16 +327,16 @@ class Breakdown(QWidget):
         bar.addWidget(self.heading, 1)
         bar.addWidget(self.show_all)
         right = self._section(bar, chunks)
-        split = QSplitter()
-        split.addWidget(left)
-        split.addWidget(right)
-        split.setStretchFactor(0, 2)
-        split.setStretchFactor(1, 3)
-        split.setSizes([480, 720])
+        panes = QSplitter()
+        panes.addWidget(left)
+        panes.addWidget(right)
+        panes.setStretchFactor(0, split[0])
+        panes.setStretchFactor(1, split[1])
+        panes.setSizes([240 * split[0], 240 * split[1]])
         column = QVBoxLayout(self)
         column.setContentsMargins(0, 0, 0, 0)
         column.addWidget(self.summary)
-        column.addWidget(split, 1)
+        column.addWidget(panes, 1)
 
     @staticmethod
     def _section(top: "QWidget | QHBoxLayout", table: Table) -> QWidget:
@@ -733,19 +768,21 @@ class SparkWindow(QWidget):
         self._add_tab("tiles", self.tile_page, "Tile entities")
 
     def _build_loads(self) -> None:
-        self.load_summary = QLabel()
-        self.load_summary.setWordWrap(True)
+        self.load_worlds = Table(["World", "Loads", "Unloads"], self.ink)
+        self.load_causes = Table(["Cause", "Loads", "Unloads"], self.ink)
         self.load_chunks = Table(
             ["Loads", "Unloads", "World", "x", "z", "Loaded by", "Unloads queued by", FORCED_COLUMN], self.ink
         )
         self.load_chunks.doubleClicked.connect(lambda index: self._copy_tp(self.load_chunks.data_at()))
         self.load_chunks.customContextMenuRequested.connect(lambda pos: self._chunk_menu(pos, self.load_chunks))
-        page = QWidget()
-        column = QVBoxLayout(page)
-        column.setContentsMargins(0, 0, 0, 0)
-        column.addWidget(self.load_summary)
-        column.addWidget(self.load_chunks, 1)
-        self._add_tab("loads", page, "Chunk loads")
+        self.load_page = Breakdown(
+            [("By world: every load", self.load_worlds), ("By cause: the listed chunks, sampled", self.load_causes)],
+            self.load_chunks,
+            "Chunks loaded the most",
+            split=(1, 2),
+        )
+        self.load_summary = self.load_page.summary
+        self._add_tab("loads", self.load_page, "Chunk loads")
 
     def _build_forced(self) -> None:
         self.forced_mods = Table(["Mod", "World", "Chunks", "Tickets", "For players", "On entities"], self.ink)
@@ -767,19 +804,12 @@ class SparkWindow(QWidget):
         self.tick_minutes.doubleClicked.connect(lambda index: self._tick_minute(self.tick_minutes.data_at()))
         self.slow_ticks = Table(["ms", "At", "Minute", "GC ms"], self.ink)
         self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
-        minutes, slowest = QWidget(), QWidget()
-        for box, title, table in (
-            (minutes, "Per minute (counts only the listed slow ticks)", self.tick_minutes),
-            (slowest, "The slowest ticks", self.slow_ticks),
-        ):
-            inner = QVBoxLayout(box)
-            inner.setContentsMargins(0, 0, 0, 0)
-            inner.addWidget(QLabel(title))
-            inner.addWidget(table, 1)
         tables = QSplitter()
-        tables.addWidget(minutes)
-        tables.addWidget(slowest)
-        tables.setSizes([700, 400])
+        tables.addWidget(Breakdown._section(_heading_small("Per minute: the listed slow ticks"), self.tick_minutes))
+        tables.addWidget(Breakdown._section(_heading_small("The slowest ticks"), self.slow_ticks))
+        tables.setStretchFactor(0, 3)
+        tables.setStretchFactor(1, 2)
+        tables.setSizes([720, 480])
         page = QWidget()
         column = QVBoxLayout(page)
         column.setContentsMargins(0, 0, 0, 0)
@@ -1515,7 +1545,7 @@ class SparkWindow(QWidget):
                 _item(spark.counts_text(c.counts, 4), tip=spark.counts_text(c.counts, 99).replace(", ", "\n")),
                 _forced_item(forced, c.world, c.x, c.z),
             ], ("world", c.world), *(("type", k) for k in c.counts)))  # fmt: skip
-        self.chunks.setColumnHidden(5, not forced)
+        self.chunks.setColumnHidden(5, not any(r[5].text() for r in rows))
         self.chunks.fill(rows, 0, stretch=4)
         self.chunks.cap(5, 160)
         total, listed = sum(p.entity_counts.values()), len(rows)
@@ -1559,7 +1589,7 @@ class SparkWindow(QWidget):
                 _item(most, tip="ticking/all\n" + "\n".join(parts)),
                 _forced_item(forced, c.world, c.x, c.z),
             ], ("world", c.world), *(("type", n) for n in names)))  # fmt: skip
-        self.tile_chunks.setColumnHidden(6, not forced)
+        self.tile_chunks.setColumnHidden(6, not any(r[6].text() for r in rows))
         self.tile_chunks.fill(rows, 0, stretch=5)
         self.tile_chunks.cap(6, 160)
         self.tile_page.say(
@@ -1577,25 +1607,49 @@ class SparkWindow(QWidget):
             text += f" No chunk was loaded {cl.min_loads} times or more."
         if cl.untracked:
             text += f" {cl.untracked} loads weren't counted per chunk (too many chunks at once)."
-        if worlds := spark.chunk_load_worlds(cl):
-            text += f" By world (loads/unloads): {worlds}."
-        self.load_summary.setText(text)
+        self.load_page.say(text)
+        slots = _world_slots({w: n[0] + n[1] for w, n in cl.worlds.items()})
+        top = max((n[0] for n in cl.worlds.values()), default=1) or 1
+        worlds = [
+            _tagged([_item(w, slot=slots.get(w)), _item(str(n[0]), n[0], n[0] / top), _item(str(n[1]), n[1])],
+                    ("world", w))
+            for w, n in cl.worlds.items()
+            if n[0] or n[1] or any(c.world == w for c in cl.chunks)
+        ]  # fmt: skip
+        self.load_worlds.fill(worlds, 1)
+        self.load_worlds.spread({0: 120})
+        by_cause: dict[str, list[int]] = defaultdict(lambda: [0, 0])
         top = max((c.loads for c in cl.chunks), default=1) or 1
         forced = spark.forced_lookup(p)
         rows = []
         for c in cl.chunks:
             x, z = c.x * 16 + 8, c.z * 16 + 8
-            causes = spark.causes_text(c, p.class_sources, 5) or "no cause sampled"
-            unloads = spark.causes_text(c, p.class_sources, 5, unloads=True)
-            full = "\n".join(f"{spark.load_cause_text(n, p.class_sources)} {k}" for n, k in c.causes)
-            full_unloads = "\n".join(f"{spark.load_cause_text(n, p.class_sources)} {k}" for n, k in c.unload_causes)
-            rows.append([
-                _item(str(c.loads), c.loads, c.loads / top, data=(x, z)), _item(str(c.unloads), c.unloads),
-                _item(c.world), _item(str(x), x), _item(str(z), z), _item(causes, tip=full),
-                _item(unloads, tip=full_unloads), _forced_item(forced, c.world, c.x, c.z),
-            ])  # fmt: skip
-        self.load_chunks.setColumnHidden(7, not forced)
-        self.load_chunks.fill(rows, 0, stretch=6, wide=5)
+            loads = [(spark.load_cause_text(n, p.class_sources), k) for n, k in c.causes]
+            unloads = [(spark.load_cause_text(n, p.class_sources), k) for n, k in c.unload_causes]
+            for side, causes in enumerate((loads, unloads)):
+                for name, k in causes:
+                    by_cause[name][side] += k
+            rows.append(_tagged([
+                _item(str(c.loads), c.loads, c.loads / top, data=(x, z), heat=_level(c.loads, 10, spark.CHURN_LOADS)),
+                _item(str(c.unloads), c.unloads),
+                _item(c.world, slot=slots.get(c.world)), _item(str(x), x), _item(str(z), z),
+                _item(", ".join(f"{n} {k}" for n, k in loads[:5]) or "no cause sampled",
+                      tip="\n".join(f"{n} {k}" for n, k in loads)),
+                _item(", ".join(f"{n} {k}" for n, k in unloads[:5]), tip="\n".join(f"{n} {k}" for n, k in unloads)),
+                _forced_item(forced, c.world, c.x, c.z),
+            ], ("world", c.world), *(("cause", n) for n, _ in loads + unloads)))  # fmt: skip
+        top = max((n[0] for n in by_cause.values()), default=1) or 1
+        causes = [
+            _tagged([_item(name, tip=name), _item(str(n[0]), n[0], n[0] / top), _item(str(n[1]), n[1])],
+                    ("cause", name))
+            for name, n in by_cause.items()
+        ]  # fmt: skip
+        self.load_causes.fill(causes, 1)
+        self.load_causes.spread({0: 160})
+        self.load_chunks.setColumnHidden(7, not any(r[7].text() for r in rows))
+        self.load_chunks.fill(rows, 0)
+        self.load_chunks.spread({5: 180, 6: 180}, caps={7: 160})
+        self.load_page.clear()
 
     def _show_forced(self, p: spark.Profile) -> None:
         fc = p.forced or spark.ForcedChunks()
@@ -1653,11 +1707,12 @@ class SparkWindow(QWidget):
             wid = spark.window_at(p, t.start)
             by_minute.setdefault(wid, []).append(t)
             rows.append([
-                _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid),
+                _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid, heat=_level(t.duration, 500, 1000)),
                 _item(spark.span_text(t.start), t.start), _item(str(wid) if wid else "", wid),
                 _item(str(t.gc) if t.gc else "", t.gc),
             ])  # fmt: skip
         self.slow_ticks.fill(rows, 0, stretch=-1)
+        self.slow_ticks.spread()
         most = max((len(v) for v in by_minute.values()), default=1) or 1
         minutes = []
         for w in p.windows if st.listed else []:
@@ -1666,15 +1721,18 @@ class SparkWindow(QWidget):
             mine = by_minute.get(w.id, [])
             slow_time = sum(t.duration for t in mine)
             gc = sum(t.gc for t in mine)
+            second = sum(t.duration >= 1000 for t in mine)
             minutes.append([
                 _item(str(w.id), w.id, data=w.id),
                 _item(spark.span_text(w.start - p.start) if w.start else "", w.start),
                 _item(f"{w.tps:.1f}", w.tps), _item(str(len(mine)), len(mine), len(mine) / most),
-                _item(str(sum(t.duration >= 1000 for t in mine)), sum(t.duration >= 1000 for t in mine)),
-                _item(f"{w.mspt_max:.0f}", w.mspt_max), _item(spark.ms_text(slow_time), slow_time),
+                _item(str(second), second, heat=0.1 if second else None),
+                _item(f"{w.mspt_max:.0f}", w.mspt_max, heat=_level(w.mspt_max, 500, 1000)),
+                _item(spark.ms_text(slow_time), slow_time),
                 _item(spark.ms_text(gc) if gc else "", gc),
             ])  # fmt: skip
         self.tick_minutes.fill(minutes, 6, stretch=-1)
+        self.tick_minutes.spread()
 
     def _pair(self) -> tuple[tuple[spark.Heap, str], tuple[spark.Heap, str]] | None:
         """The two summaries compared, earlier first; None when not comparing."""
