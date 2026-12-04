@@ -333,7 +333,7 @@ def test_spark_slow_ticks_tab(open_window, monkeypatch):
         for table in (sw.slow_ticks, sw.tick_minutes):  # the columns share out the width: no gap at the right
             width = table.horizontalHeader().length()
             assert width >= table.viewport().width() and width >= sum(table._spread.values())
-        sw._tick_minute(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))
+        sw._tick_picked(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))  # no call tree: its minute
         wait_for(lambda: sw.windows == [2] and sw.tick_chart.selected == {2})
         sw.tick_chart.picked.emit(None)
         wait_for(lambda: not sw.windows)
@@ -355,15 +355,22 @@ def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
         wait_for(lambda: sw.digest is not None)
         model = sw.slow_ticks.model_
         headers = [model.headerData(c, Qt.Orientation.Horizontal) for c in range(model.columnCount())]
-        assert headers[4:] == ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save"]
+        assert headers[4:] == ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save", "Call tree"]
         first = [sw.slow_ticks.proxy.index(0, c).data() for c in range(4, 8)]  # the slowest: the save
         assert first == ["Personal World 180 300", "1200", "", "save"]
         second = [sw.slow_ticks.proxy.index(1, c).data() for c in range(4, 8)]
         assert second == ["Personal World 180 80, Nether 20", "15", "34 (Nether)", ""]
+        assert [sw.slow_ticks.proxy.index(r, 8).data() for r in (0, 1)] == ["slow tick 1", "slow tick 2"]
         names = [sw.threads.itemData(i) for i in range(sw.threads.count())]
         assert names[0] == "Server thread" and names[2:4] == ["slow ticks", names[3]]  # after a separator
-        sw.threads.setCurrentIndex(3)
-        wait_for(lambda: "thread slow tick 1 (" in sw.text or "slow tick 1 (" in sw.text)
+        sw.threads.setCurrentIndex(2)
+        wait_for(lambda: "Thread slow ticks:" in sw.text)
+        sw._tick_picked(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))  # its call tree
+        wait_for(lambda: "Thread slow tick 1 (" in sw.text)
+        assert sw.threads.currentData() == names[3] and sw.tab_keys[sw.tabs.currentIndex()] == "calls"
+        sw._tick_picked(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))  # again: back
+        wait_for(lambda: "Thread Server thread:" in sw.text)
+        assert sw.threads.currentIndex() == 0
     finally:
         sw.close()
 

@@ -72,6 +72,7 @@ FORCED_COLUMN = "Kept loaded by"  # the mods whose chunk loading tickets force t
 TICK_COLUMNS = ["ms", "At", "Minute", "GC ms"]
 # SparkNH data version 3: what each tick did, measured
 TICK_DETAIL_COLUMNS = ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save"]
+TICK_TREE_COLUMN = "Call tree"  # SparkNH 3: the slowest ticks have their own call tree
 # {calls}, {callers}, {summary} and {copy} are the host's keys for them (keys.ACTIONS).
 HINTS = {
     "overview": "Click a minute in the chart to show only that minute in every tab   {copy}: copy the report for an"
@@ -806,7 +807,7 @@ class SparkWindow(QWidget):
         )
         self.tick_minutes.doubleClicked.connect(lambda index: self._tick_minute(self.tick_minutes.data_at()))
         self.slow_ticks = Table(TICK_COLUMNS, self.ink)
-        self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
+        self.slow_ticks.doubleClicked.connect(lambda index: self._tick_picked(self.slow_ticks.data_at()))
         tables = QSplitter()
         tables.addWidget(Breakdown._section(_heading_small("Per minute: the listed slow ticks"), self.tick_minutes))
         tables.addWidget(Breakdown._section(_heading_small("The slowest ticks"), self.slow_ticks))
@@ -827,6 +828,18 @@ class SparkWindow(QWidget):
     def _tick_minute(self, wid: object) -> None:
         if wid:
             self.set_scope(windows=None if self.windows == [wid] else [wid])
+
+    def _tick_picked(self, data: object) -> None:
+        """A slow tick with a call tree shows it in the Call tree tab (again: back to the default thread); one
+        without shows its minute."""
+        wid, tree = data if isinstance(data, tuple) else (data, None)
+        if not tree:
+            self._tick_minute(wid)
+        elif self.thread == tree:
+            self.set_scope(thread=None)
+        else:
+            self.set_scope(thread=tree, windows=None)
+            self.show_tab("calls")
 
     def _build_heap(self) -> None:
         self.heap_classes = Table(["Class", "Mod", "Objects", "Size"], self.ink)
@@ -1161,6 +1174,10 @@ class SparkWindow(QWidget):
             return
         for key, value in changes.items():
             setattr(self, key, value)
+        if "thread" in changes:  # picked elsewhere than the thread list: show it there too
+            self.threads.blockSignals(True)
+            self.threads.setCurrentIndex(max(0, self.threads.findData(self.thread)) if self.thread else 0)
+            self.threads.blockSignals(False)
         self.method, self.up, self.history = None, False, []
         profile, name, thread, windows, fold = self.profile, self.name_, self.thread, self.windows, self.fold()
 
@@ -1709,26 +1726,32 @@ class SparkWindow(QWidget):
         self.tick_chart.set_profile(p, self.windows)
         top = max((t.duration for t in st.listed), default=1) or 1
         measured = any(t.measured for t in st.listed)
+        trees = {t.tick: t.name for t in p.tick_threads[1:]}
         by_minute: dict[int, list[spark.SlowTick]] = {}
         rows = []
         for t in st.listed:
             wid = spark.window_at(p, t.start)
             by_minute.setdefault(wid, []).append(t)
+            tree = trees.get(t.start)
+            heat = _level(t.duration, 500, 1000)
             row = [
-                _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid, heat=_level(t.duration, 500, 1000)),
+                _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=(wid, tree), heat=heat),
                 _item(spark.span_text(t.start), t.start), _item(str(wid) if wid else "", wid),
                 _item(str(t.gc) if t.gc else "", t.gc),
             ]  # fmt: skip
             if measured:
-                where = ", ".join(f"{w} {ms:.0f}" for w, ms in t.worlds)
+                where = ", ".join(f"{w} {ms:.0f}" for w, ms in t.worlds if ms >= 0.5)
                 slowest = t.worlds[0][1] if t.worlds else 0.0
                 loads = f"{t.chunk_loads}" + (f" ({t.load_world})" if t.load_world else "") if t.chunk_loads else ""
                 row += [
                     _item(where, slowest), _item(f"{t.outside_worlds:.0f}" if t.measured else "", t.outside_worlds),
                     _item(loads, t.chunk_loads), _item("save" if t.save else "", int(t.save)),
                 ]  # fmt: skip
+            if trees:
+                tip = "Double-click: this tick's calls" if tree else "No call tree: only the slowest ticks have one"
+                row.append(_item(tree.partition(" (")[0] if tree else "", tree or "", tip=tip))
             rows.append(row)
-        columns = TICK_COLUMNS + (TICK_DETAIL_COLUMNS if measured else [])
+        columns = TICK_COLUMNS + (TICK_DETAIL_COLUMNS if measured else []) + ([TICK_TREE_COLUMN] if trees else [])
         self.slow_ticks.fill(rows, 0, stretch=-1, columns=columns)
         self.slow_ticks.spread(flex={4: 160} if measured else None)
         most = max((len(v) for v in by_minute.values()), default=1) or 1

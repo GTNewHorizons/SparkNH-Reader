@@ -1040,7 +1040,8 @@ def test_slow_tick_trees_cut_and_capped():
     ]
     view = spark.View(p, tick)
     assert view.own_by_method().get("x.Loop.tick", 0) == 4_000  # the cut calls aren't its own time
-    assert "(smaller calls)" not in [k for k, _, _ in spark.busier_in_slow_ticks(p)]
+    assert view.own_by_method()["(smaller calls) in Loop.tick"] == 6_000  # listed by caller
+    assert not [k for k, _, _ in spark.busier_in_slow_ticks(p) if k.startswith("(smaller calls)")]
     assert view.own_by_package() == {"x (package)": 10_000}  # the cut calls count for their caller's mod
     tree = spark.focus_report(p, "a", "Loop", False, thread="slow tick 1")
     assert "\n 60.0%     6.0s    (smaller calls)  (own 60.0%)" in tree

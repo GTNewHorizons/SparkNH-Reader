@@ -1554,6 +1554,9 @@ class View:
             what = "sleeping in" if sleeping else "waiting for another thread in"
             return f"{what} {short_name(who)}" if who else what.rpartition(" in")[0]
         f = self.thread.frames[i]
+        if f.key == SMALLER_CALLS:  # a tick tree's cut calls, by caller
+            up = self.parent[i]
+            return f"{SMALLER_CALLS} in {short_name(self.thread.frames[up].key)}" if up >= 0 else f.key
         if is_native(f.cls):
             java = self._java_above(i)
             return f"{short_name(f.key)} in {short_name(java)}" if java else f.key
@@ -2426,7 +2429,7 @@ def tick_details_text(t: SlowTick) -> str:
     loads (Seth)": where a measured slow tick's time went. Empty for a tick that wasn't measured."""
     if not t.measured:
         return ""
-    worlds = [f"{w} {ms_text(ms)}" for w, ms in t.worlds]
+    worlds = [f"{w} {ms_text(ms)}" for w, ms in t.worlds if ms >= 0.5]
     if t.other_worlds >= 1:
         worlds.append(f"the other worlds {ms_text(t.other_worlds)}")
     parts = [", ".join(worlds)] if worlds else []
@@ -2653,7 +2656,9 @@ def busier_in_slow_ticks(p: Profile, top: int = 5) -> list[tuple[str, float, flo
     slow_all = sum(slow.values()) or 1.0
     work = sum(ms for label, ms in everyday.items() if label not in IDLE_LABELS) or 1.0
     rows = [
-        (label, ms / slow_all, everyday.get(label, 0.0) / work) for label, ms in slow.items() if label != SMALLER_CALLS
+        (label, ms / slow_all, everyday.get(label, 0.0) / work)
+        for label, ms in slow.items()
+        if not label.startswith(SMALLER_CALLS)
     ]
     rows = [r for r in rows if r[1] >= 0.02 and r[1] > 2 * r[2]]
     return sorted(rows, key=lambda r: r[2] - r[1])[:top]
