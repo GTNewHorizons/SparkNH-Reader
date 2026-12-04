@@ -5,6 +5,7 @@ fields used here are read, by number, so profiles from newer spark versions stil
 """
 
 import csv
+import gc
 import gzip
 import re
 import struct
@@ -54,17 +55,25 @@ def _varint(buf: memoryview, i: int) -> tuple[int, int]:
 
 
 def _fields(buf: memoryview) -> Iterator[tuple[int, int, object]]:
-    i = 0
-    while i < len(buf):
-        key, i = _varint(buf, i)
+    i, n = 0, len(buf)
+    while i < n:
+        key = buf[i]
+        i += 1
+        if key >= 0x80:  # one byte is the common case: no call for it
+            key, i = _varint(buf, i - 1)
         number, wire = key >> 3, key & 7
-        if wire == 0:
+        if wire == 2:
+            if i >= n:
+                raise ProfileError("truncated profile")
+            size = buf[i]
+            i += 1
+            if size >= 0x80:
+                size, i = _varint(buf, i - 1)
+            value, i = buf[i : i + size], i + size
+        elif wire == 0:
             value, i = _varint(buf, i)
         elif wire == 1:
             value, i = buf[i : i + 8], i + 8
-        elif wire == 2:
-            size, i = _varint(buf, i)
-            value, i = buf[i : i + size], i + size
         elif wire == 5:
             value, i = buf[i : i + 4], i + 4
         else:
@@ -154,7 +163,7 @@ class _Msg:
 # --- profile model ---------------------------------------------------------------------------------
 
 
-@dataclass
+@dataclass(slots=True)  # hundreds of thousands in a big profile
 class Frame:
     cls: str
     method: str
@@ -162,10 +171,10 @@ class Frame:
     times: list[float]  # per time window
     children: list[int]
     source: str = ""  # the mod whose mixin merged this method into the class, when spark reports it
+    key: str = field(init=False, repr=False, compare=False)  # Class.method: made once, it is asked for a lot
 
-    @property
-    def key(self) -> str:
-        return f"{self.cls}.{self.method}"
+    def __post_init__(self) -> None:
+        self.key = f"{self.cls}.{self.method}"
 
 
 @dataclass
@@ -387,6 +396,7 @@ class Profile:
     windows: list[Window] = field(default_factory=list)  # in the order the frame times use
     metrics: dict[str, Series] = field(default_factory=dict)  # name in _METRIC_FIELDS -> series, when spark sends them
     names: str = ""  # "mcp" when func_ names were made readable, "raw" when that was not possible
+    views: dict = field(default_factory=dict, repr=False, compare=False)  # View.of's last few, to share their work
 
     @property
     def duration_ms(self) -> int:
@@ -715,11 +725,7 @@ def parse(data: bytes) -> Profile:
     )
     _statistics(p, meta.msg(7), meta.msg(8), meta.msg(9), meta.msgs(13))
     for t in root.msgs(2):
-        frames = [
-            Frame(hidden_class(f.str(3)), f.str(4), f.int(6), f.doubles(8), f.ints(9), _frame_source(p, f))
-            for f in t.msgs(3)
-        ]
-        p.threads.append(Thread(t.str(1), frames, t.ints(5), t.doubles(4)))
+        p.threads.append(Thread(t.str(1), _frames(p, t), t.ints(5), t.doubles(4)))
     stats_by_id = root.msg_map(7, int_keys=True)
     # spark numbers the minutes since 1970; 1, 2, 3... read better and work the same with --window.
     p.windows = [_window(i, stats_by_id.get(wid) or _Msg(b"")) for i, wid in enumerate(root.ints(6), 1)]
@@ -741,12 +747,104 @@ def parse_health(data: bytes) -> Profile:
     return p
 
 
-def _frame_source(p: Profile, f: "_Msg") -> str:
-    """The mod spark credits a method to (a mixin that merged it), keyed by the names as sampled."""
-    cls, method, desc, line = f.str(3), f.str(4), f.str(7), f.int(6)
-    if desc and (mod := p.method_sources.get(f"{cls};{method};{desc}")):
-        return mod
-    return p.line_sources.get(f"{cls};{line}", "") if line else ""
+# What _frames reads of a StackTraceNode, as the _Msg getter that would read it (the schema test checks them).
+FRAME_FIELDS = {3: "str", 4: "str", 6: "int", 7: "str", 8: "doubles", 9: "ints"}  # class, method, line, desc
+
+
+def _frames(p: Profile, thread: "_Msg") -> list[Frame]:
+    """A thread's frames (its field 3), read straight off the wire as FRAME_FIELDS says, rather than through _Msg:
+    they are most of a profile (a big one has hundreds of thousands). The last of a repeated field wins, as with
+    _Msg. The names repeat, so each is decoded once."""
+    texts: dict[memoryview, str] = {}
+    classes: dict[str, str] = {}
+    method_sources, line_sources = p.method_sources, p.line_sources
+    unpack = struct.unpack
+    out: list[Frame] = []
+    try:
+        for _, buf in thread.raw.get(3, ()):
+            n, i = len(buf), 0
+            cls_b = method_b = desc_b = None
+            line = 0
+            times: list[float] = []
+            children: list[int] = []
+            while i < n:
+                key = buf[i]
+                i += 1
+                if key >= 0x80:
+                    key, i = _varint(buf, i - 1)
+                number, wire = key >> 3, key & 7
+                if wire == 2:
+                    size = buf[i]
+                    i += 1
+                    if size >= 0x80:
+                        size, i = _varint(buf, i - 1)
+                    end = i + size
+                    if end > n:
+                        raise ProfileError("truncated profile")
+                    if number == 3:
+                        cls_b = buf[i:end]
+                    elif number == 4:
+                        method_b = buf[i:end]
+                    elif number == 7:
+                        desc_b = buf[i:end]
+                    elif number == 8:
+                        times += unpack(f"<{size // 8}d", buf[i:end])
+                    elif number == 9:
+                        while i < end:
+                            v = buf[i]
+                            i += 1
+                            if v >= 0x80:  # child indices take 2 or 3 bytes in a big profile: inline
+                                v &= 0x7F
+                                shift = 7
+                                while True:
+                                    b = buf[i]
+                                    i += 1
+                                    v |= (b & 0x7F) << shift
+                                    if b < 0x80:
+                                        break
+                                    shift += 7
+                                v = v - (1 << 64) if v >= 1 << 63 else v
+                            children.append(v)
+                    i = end
+                elif wire == 0:
+                    v = buf[i]
+                    i += 1
+                    if v >= 0x80:
+                        v, i = _varint(buf, i - 1)
+                        v = v - (1 << 64) if v >= 1 << 63 else v
+                    if number == 6:
+                        line = v
+                    elif number == 9:
+                        children.append(v)
+                elif wire == 1:
+                    if number == 8:
+                        times.append(unpack("<d", buf[i : i + 8])[0])
+                    i += 8
+                elif wire == 5:
+                    i += 4
+                else:
+                    raise ProfileError(f"not a spark profile (wire type {wire})")
+            names = []
+            for raw in (cls_b, method_b, desc_b):
+                if raw is None:
+                    names.append("")
+                elif (text := texts.get(raw)) is None:
+                    text = texts[raw] = bytes(raw).decode("utf-8", "replace")
+                    names.append(text)
+                else:
+                    names.append(text)
+            cls, method, desc = names
+            source = ""
+            if desc and method_sources:
+                source = method_sources.get(f"{cls};{method};{desc}", "")
+            if not source and line and line_sources:
+                source = line_sources.get(f"{cls};{line}", "")
+            if (shown := classes.get(cls)) is None:
+                shown = classes[cls] = hidden_class(cls)
+            out.append(Frame(shown, method, line, times, children, source))
+    except (IndexError, struct.error) as e:
+        raise ProfileError("truncated profile") from e
+    return out
 
 
 # --- loading -----------------------------------------------------------------------------------------
@@ -873,9 +971,15 @@ def unpack(data: bytes) -> bytes:
 def parse_upload(data: bytes) -> "Profile | Heap":
     data = unpack(data)
     kind = kind_of(data)
-    if kind == "heap":
-        return parse_heap(data)
-    return parse_health(data) if kind == "health" else readable(parse(data))
+    was_on = gc.isenabled()
+    gc.disable()  # parsing makes a lot of small objects and no cycles: collecting while it runs costs a third more
+    try:
+        if kind == "heap":
+            return parse_heap(data)
+        return parse_health(data) if kind == "health" else readable(parse(data))
+    finally:
+        if was_on:
+            gc.enable()
 
 
 _EXTENSIONS = {"sampler": ".sparkprofile", "heap": ".sparkheap", "health": ".sparkhealth"}
@@ -1054,11 +1158,13 @@ def readable(p: Profile) -> Profile:
 
     for f in frames:
         f.method = rename(f.method)
+        f.key = f"{f.cls}.{f.method}"
     for c in churn:
         c.causes = [(_renamed_cause(cause, rename), n) for cause, n in c.causes]
         c.unload_causes = [(_renamed_cause(cause, rename), n) for cause, n in c.unload_causes]
     if frames:
         p.names = "mcp" if names else "raw"
+    p.views.clear()  # what they worked out has the old names
     return p
 
 
@@ -1161,7 +1267,20 @@ def package_of(cls: str, sources: dict[str, str] | None = None) -> str:
 
 
 class View:
-    """One thread of a profile, weighted by all time windows or only some."""
+    """One thread of a profile, weighted by all time windows or only some. What it works out is kept: get one with
+    View.of to share that with the other reports on the same thread and minutes."""
+
+    KEPT = 4  # views kept per profile: each holds a few lists as long as the thread's frames
+
+    @classmethod
+    def of(cls, profile: "Profile", thread: str | None = None, windows: Iterable[int] | None = None) -> "View":
+        picked = pick_thread(profile, thread)
+        key = (id(picked), tuple(windows) if windows is not None else None)  # threads can share a name
+        view = profile.views.pop(key, None) or cls(profile, picked, windows)
+        profile.views[key] = view  # the most recent last
+        while len(profile.views) > cls.KEPT:
+            profile.views.pop(next(iter(profile.views)))
+        return view
 
     def __init__(self, profile: Profile, thread: Thread, windows: Iterable[int] | None = None) -> None:
         self.profile, self.thread = profile, thread
@@ -1179,10 +1298,17 @@ class View:
         roots = sum(self.total[i] for i in thread.roots)
         self.whole = weight(thread.times) if thread.times else roots
         self.whole = self.whole or roots or 1.0
+        total = self.total
         self.parent = [-1] * len(thread.frames)
+        self.owns = [0.0] * len(thread.frames)  # per frame, the time not in its children
         for i, f in enumerate(thread.frames):
+            mine = total[i]
             for c in f.children:
                 self.parent[c] = i
+                mine -= total[c]
+            self.owns[i] = mine if mine > 0 else 0.0
+        self._kinds: list[str | None] | None = None
+        self.memo: dict = {}  # what reports work out from the view, once (see _remembered)
         self._owners: list[str] | None = None
         self._waits: list[tuple[str, str]] | None = None
         self._labels: dict[str, str] | None = None
@@ -1193,10 +1319,32 @@ class View:
         return self._merged.get(key) or package_of(key.rpartition(".")[0], self.profile.class_sources)
 
     def own(self, i: int) -> float:
-        return max(0.0, self.total[i] - sum(self.total[c] for c in self.thread.frames[i].children))
+        return self.owns[i]
+
+    def kinds(self) -> list[str | None]:
+        """Per frame, the kind of work (TICK_PARTS) it starts, if it starts one."""
+        if self._kinds is None:
+            by_key: dict[str, str | None] = {}  # what a frame starts depends on its Class.method only
+            out: list[str | None] = []
+            for f in self.thread.frames:
+                if (kind := by_key.get(f.key, "")) == "":
+                    kind = by_key[f.key] = next((name for name, wanted in TICK_PARTS if wanted(f)), None)
+                out.append(kind)
+            self._kinds = out
+        return self._kinds
+
+    def _remembered(self, name: str, work: Callable[[], dict]) -> dict:
+        """work's dict, worked out once; a copy each time, so a caller can't change what the next one gets."""
+        if name not in self.memo:
+            self.memo[name] = work()
+        found = self.memo[name]
+        return defaultdict(found.default_factory, found) if isinstance(found, defaultdict) else dict(found)
 
     def own_by_method(self) -> dict[str, float]:
         """Own time per method; waiting and native frames under the labels own_label gives them."""
+        return self._remembered("own_by_method", self._own_by_method)
+
+    def _own_by_method(self) -> dict[str, float]:
         out: dict[str, float] = defaultdict(float)
         labels: dict[str, str] = {}
         waits = self.waits()
@@ -1218,12 +1366,16 @@ class View:
         region files, but the backup mod asked for them)."""
         if self._owners is None:
             frames, sources = self.thread.frames, self.profile.class_sources
+            packages: dict[str, str] = {}  # class -> owner: classes repeat a lot
             out = [""] * len(frames)
             # (frame, nearest mod above, nearest game code above)
             stack: list[tuple[int, str | None, str | None]] = [(r, None, None) for r in self.thread.roots]
             while stack:
                 i, mod_above, game_above = stack.pop()
-                label = frames[i].source or package_of(frames[i].cls, sources)
+                cls = frames[i].cls
+                if (package := packages.get(cls)) is None:
+                    package = packages[cls] = package_of(cls, sources)
+                label = frames[i].source or package
                 if label in _CHARGED:
                     out[i] = mod_above or game_above or label
                 else:
@@ -1238,6 +1390,9 @@ class View:
 
     def own_by_package(self) -> dict[str, float]:
         """Own time per mod; the main thread's wait for the next tick (or frame) is no one's work: a row of its own."""
+        return self._remembered("own_by_package", self._own_by_package)
+
+    def _own_by_package(self) -> dict[str, float]:
         out: dict[str, float] = defaultdict(float)
         waits = self.waits()
         for i, owner in enumerate(self.owners()):
@@ -1249,13 +1404,13 @@ class View:
         tick or frame (any thread's sleep when it is not the main one), ("wait", who waits) for blocking on another
         thread or a sleep inside work, ("", "") for none. Same rule as TICK_PARTS: a sleep inside work is that work."""
         if self._waits is None:
-            frames = self.thread.frames
+            frames, kinds = self.thread.frames, self.kinds()
             out = [("", "")] * len(frames)
             stack: list[tuple[int, str | None, tuple[str, str]]] = [(r, None, ("", "")) for r in self.thread.roots]
             while stack:
                 i, label, wait = stack.pop()
                 f = frames[i]
-                found = next((name for name, wanted in TICK_PARTS if wanted(f)), None)
+                found = kinds[i]
                 if found and (found != IDLE or label is None):
                     label = found
                 if not wait[0]:
@@ -1320,16 +1475,25 @@ class View:
 
     def total_by_method(self) -> dict[str, float]:
         """Time spent in each method including what it called; recursion is counted once."""
+        return self._remembered("total_by_method", self._total_by_method)
+
+    def _total_by_method(self) -> dict[str, float]:
         out: dict[str, float] = defaultdict(float)
-        frames = self.thread.frames
-        stack = [(r, frozenset()) for r in self.thread.roots]
+        frames, total = self.thread.frames, self.total
+        on_path: dict[str, int] = defaultdict(int)  # how many times each method is on the way down here
+        stack = [~r for r in self.thread.roots]  # ~i: going into frame i; i: leaving it
         while stack:
-            i, above = stack.pop()
+            i = stack.pop()
+            if i >= 0:
+                on_path[frames[i].key] -= 1
+                continue
+            i = ~i
             key = frames[i].key
-            if key not in above:
-                out[key] += self.total[i]
-            inner = above | {key}
-            stack += [(c, inner) for c in frames[i].children]
+            if not on_path[key]:
+                out[key] += total[i]
+            on_path[key] += 1
+            stack.append(i)
+            stack += [~c for c in frames[i].children]
         return out
 
     def matches(self, needle: str) -> list[int]:
@@ -1346,7 +1510,7 @@ class View:
         return found
 
 
-@dataclass
+@dataclass(slots=True)  # a big profile makes hundreds of thousands
 class Merged:
     """Call tree with identical frames under the same parent merged."""
 
@@ -1435,6 +1599,14 @@ def recursion_note(node: Merged) -> str:
 
 
 def callees(view: View, starts: list[int], fold: bool = True) -> Merged:
+    """What the frames at starts call, merged; kept on the view (don't change the tree)."""
+    key = ("callees", tuple(starts), fold)
+    if key not in view.memo:
+        view.memo[key] = _callees(view, starts, fold)
+    return view.memo[key]
+
+
+def _callees(view: View, starts: list[int], fold: bool) -> Merged:
     frames = view.thread.frames
     top = Merged("")
 
@@ -1451,6 +1623,14 @@ def callees(view: View, starts: list[int], fold: bool = True) -> Merged:
 
 
 def callers(view: View, starts: list[int], fold: bool = True) -> Merged:
+    """Who calls the frames at starts, merged; kept on the view (don't change the tree)."""
+    key = ("callers", tuple(starts), fold)
+    if key not in view.memo:
+        view.memo[key] = _callers(view, starts, fold)
+    return view.memo[key]
+
+
+def _callers(view: View, starts: list[int], fold: bool) -> Merged:
     frames = view.thread.frames
     top = Merged("")
     for i in starts:
@@ -2318,13 +2498,17 @@ TICK_PARTS: list[tuple[str, Callable[[Frame], bool]]] = [
 
 def tick_parts(view: View) -> dict[str, tuple[float, dict[str, float]]]:
     """Per kind of work: its time, and that time per mod (mods only)."""
-    frames, owners = view.thread.frames, view.owners()
+    return view._remembered("tick_parts", lambda: _tick_parts(view))
+
+
+def _tick_parts(view: View) -> dict[str, tuple[float, dict[str, float]]]:
+    frames, owners, kinds = view.thread.frames, view.owners(), view.kinds()
     out: dict[str, tuple[float, dict[str, float]]] = {}
     stack: list[tuple[int, str | None]] = [(r, None) for r in view.thread.roots]
     while stack:
         i, label = stack.pop()
         f = frames[i]
-        found = next((name for name, wanted in TICK_PARTS if wanted(f)), None)
+        found = kinds[i]
         if found and (found != IDLE or label is None):  # a sleep inside other work is part of that work
             label = found
         if label:
@@ -2438,6 +2622,14 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
     """What stands out for a GTNH server or client, by rules of thumb: problems first, then notes.
 
     view is None for a health report, which has no threads."""
+    if view is None:
+        return _findings(p, None)
+    if "findings" not in view.memo:
+        view.memo["findings"] = _findings(p, view)
+    return list(view.memo["findings"])
+
+
+def _findings(p: Profile, view: View | None) -> list[Finding]:
     warn: list[str] = []
     info: list[str] = []
     game = "client" if p.client else "server"
@@ -2609,7 +2801,7 @@ def summary(
         lines = header(p, name) + found + hour + timeline(p) + entities(p) + tile_entities(p) + forced_chunks(p)
         return "\n".join(lines + chunk_loads(p))
     hour = last_hour(p.metrics, p.start, p.end, "the profile", p.client, p.heap_max)
-    view = View(p, pick_thread(p, thread), windows)
+    view = View.of(p, thread, windows)
     lines = header(p, name) + findings_lines(findings(p, view)) + timeline(p) + slow_ticks(p) + hour + entities(p)
     lines += tile_entities(p) + forced_chunks(p) + chunk_loads(p)
     threads = busiest_threads(p)
@@ -2632,7 +2824,7 @@ def focus_report(
     p: Profile, name: str, method: str, up: bool, thread: str | None = None, windows: list[int] | None = None,
     min_pct: float = 0.5, max_lines: int = 80, fold: bool = True,
 ) -> str:  # fmt: skip
-    view = View(p, pick_thread(p, thread), windows)
+    view = View.of(p, thread, windows)
     starts = view.matches(method)
     if not starts:
         raise ProfileError(f"no frame matching {method!r} in thread {view.thread.name}")

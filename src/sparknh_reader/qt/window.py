@@ -109,7 +109,7 @@ class Digest:
 def digest(p: spark.Profile, thread: str | None, windows: list[int] | None, fold: bool = True) -> Digest:
     if not p.threads:
         return Digest(None, spark.findings(p, None), {}, [], [], None)
-    view = spark.View(p, spark.pick_thread(p, thread), windows)
+    view = spark.View.of(p, thread, windows)
     own, total = view.own_by_method(), view.total_by_method()
     owners: dict[str, str] = {}
 

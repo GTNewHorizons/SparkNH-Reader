@@ -181,6 +181,23 @@ def problems(seen: set[tuple[str, int, str]]) -> list[str]:
     return out
 
 
+def test_frames_read_as_msg_would():
+    sources = str_map(4, {"a.Mod;tick;()V": "amod"}) + str_map(5, {"a.Mod;3": "amod"})
+    for data in (profile_bytes(sources=sources), gtnh_profile()):
+        p = spark.parse(data)
+        threads = spark._Msg(data).msgs(2)
+        assert threads and len(threads) == len(p.threads)
+        for msg, thread in zip(threads, p.threads, strict=True):
+            fast = [(f.cls, f.method, f.line, f.times, f.children, f.source) for f in thread.frames]
+            slow = []
+            for f in msg.msgs(3):
+                cls, method, line, desc = f.str(3), f.str(4), f.int(6), f.str(7)
+                source = p.method_sources.get(f"{cls};{method};{desc}", "") if desc else ""
+                source = source or (p.line_sources.get(f"{cls};{line}", "") if line else "")
+                slow.append((spark.hidden_class(cls), method, line, f.doubles(8), f.ints(9), source))
+            assert fast == slow
+
+
 def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
     sources = str_map(3, {"a.Mod": "amod"}) + str_map(4, {"a.Mod;tick;()V": "amod"}) + str_map(5, {"a.Mod;3": "amod"})
     seen = reads(
@@ -204,9 +221,10 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
             ("HeapData", spark.parse_heap, heap_bytes(LEAKY_HEAP, sparknh_data=2, world_objects=LEAKY_WORLD)),
         ],
     )
+    # Frames are read off the wire, not through _Msg (test_frames_read_as_msg_would): their fields as declared.
+    seen |= {("ThreadNode", 3, "msgs")} | {("StackTraceNode", n, g) for n, g in spark.FRAME_FIELDS.items()}
     reached = {msg for msg, _, _ in seen}
     for msg in (
-        "StackTraceNode",
         "WindowStatistics",
         "WorldStatistics.Chunk",
         "HeapEntry",
