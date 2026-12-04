@@ -362,15 +362,21 @@ def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
         assert second == ["Personal World 180 80, Nether 20", "15", "34 (Nether)", ""]
         assert [sw.slow_ticks.proxy.index(r, 8).data() for r in (0, 1)] == ["slow tick 1", "slow tick 2"]
         names = [sw.threads.itemData(i) for i in range(sw.threads.count())]
-        assert names[0] == "Server thread" and names[2:4] == ["slow ticks", names[3]]  # after a separator
-        sw.threads.setCurrentIndex(2)
+        texts = [sw.threads.itemText(i) for i in range(sw.threads.count())]
+        assert names[:2] == [None, "Server thread"] and texts[0] == "Threads" and sw.threads.currentIndex() == 1
+        ticks = names.index("slow ticks")
+        assert names[ticks - 1] is None and texts[ticks - 1] == "Slowest ticks"  # a heading, not a thread
+        assert texts[ticks].startswith("All ") and texts[ticks + 1].startswith("Tick #1: ")
+        assert not sw.default_thread.isVisibleTo(sw)
+        sw.threads.setCurrentIndex(ticks)
         wait_for(lambda: "Thread slow ticks:" in sw.text)
+        assert sw.default_thread.isVisibleTo(sw) and sw.default_thread.text() == "Back to Server thread"
         sw._tick_picked(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))  # its call tree
         wait_for(lambda: "Thread slow tick 1 (" in sw.text)
-        assert sw.threads.currentData() == names[3] and sw.tab_keys[sw.tabs.currentIndex()] == "calls"
+        assert sw.threads.currentData() == names[ticks + 1] and sw.tab_keys[sw.tabs.currentIndex()] == "calls"
         sw._tick_picked(sw.slow_ticks.proxy.index(0, 0).data(Qt.ItemDataRole.UserRole))  # again: back
         wait_for(lambda: "Thread Server thread:" in sw.text)
-        assert sw.threads.currentIndex() == 0
+        assert sw.threads.currentIndex() == 1 and not sw.default_thread.isVisibleTo(sw)
     finally:
         sw.close()
 

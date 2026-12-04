@@ -255,7 +255,7 @@ def start(argv: list[str], settings_path: Path | None = None) -> tuple[Standalon
     # After an update: the Windows shortcut may start a Python that moved, installed skills may have older instructions
     for name, work in (
         ("shortcut", shortcut.refresh),
-        ("skills", lambda: skill_install.refresh_if_updated(update.current_version(), cache_dir() / "skills-version")),
+        ("skills", skill_install.refresh_outdated),
     ):
         future = host.submit(asyncio.to_thread(work))
         future.add_done_callback(

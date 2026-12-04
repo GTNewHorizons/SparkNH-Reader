@@ -109,7 +109,7 @@ def test_refresh_updates_installed_skills_and_keeps_their_checkout(tmp_path, mon
     (folder / "SKILL.md").write_text("old", encoding="utf-8")
     (folder / "checkout.txt").write_text("C:/elsewhere", encoding="utf-8")
 
-    assert skill.refresh_installed() == ["claude"]
+    assert skill.refresh_outdated() == ["claude"]
     assert "SparkNH Reader" in (folder / "SKILL.md").read_text(encoding="utf-8") and (folder / "spark.py").is_file()
     assert (folder / "checkout.txt").read_text(encoding="utf-8") == "C:/elsewhere"
     assert not (tmp_path / ".agents").exists()  # not installed for Codex: left alone
@@ -144,14 +144,22 @@ def test_found_is_per_agent():
     assert skill.found("opencode") and skill.detected() == ["opencode"]
 
 
-def test_skills_are_refreshed_once_per_version(tmp_path):
+def test_skills_are_refreshed_when_their_files_differ(monkeypatch):
+    monkeypatch.setattr(skill, "_version", lambda: "1.1.0")
     folder, _ = skill.install(agent="claude")
-    marker = tmp_path / "skills-version"
-    (folder / "SKILL.md").write_text("old", encoding="utf-8")
-    assert skill.refresh_if_updated("1.0.0", marker) == ["claude"] and (folder / "SKILL.md").read_text() != "old"
-    (folder / "SKILL.md").write_text("old", encoding="utf-8")
-    assert skill.refresh_if_updated("1.0.0", marker) == [] and (folder / "SKILL.md").read_text() == "old"
-    assert skill.refresh_if_updated("1.1.0", marker) == ["claude"]
+    (folder / "checkout.txt").write_text("C:/mine", encoding="utf-8")
+    assert skill.state("claude") == "current" and skill.refresh_outdated() == []
+    (folder / "SKILL.md").write_text("old", encoding="utf-8")  # same version: a checkout's edit
+    assert skill.state("claude") == "outdated" and skill.refresh_outdated() == ["claude"]
+    assert (folder / "SKILL.md").read_text(encoding="utf-8") != "old" and skill.state("claude") == "current"
+    assert (folder / "checkout.txt").read_text(encoding="utf-8") == "C:/mine"
+    command = skill.commands_dir("claude") / skill.COMMAND
+    command.write_text(f"old /spark for {skill.SKILL}", encoding="utf-8")
+    assert skill.refresh_outdated() == ["claude"] and command.read_text(encoding="utf-8") != "old"
+    (folder / "SKILL.md").write_text("from later", encoding="utf-8")
+    (folder / skill.VERSION_FILE).write_text("1.2.0", encoding="utf-8")  # a newer reader's: left alone
+    assert skill.state("claude") == "newer" and skill.refresh_outdated() == []
+    assert skill.state("codex") == "missing"
 
 
 def test_settings_install_and_remove_the_skill(tmp_path):

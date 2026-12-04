@@ -474,6 +474,24 @@ def test_where_the_tick_goes(monkeypatch):
     assert "[info] The server thread waits 10.0% of the time between ticks (headroom)" in found
 
 
+def test_where_the_tick_goes_by_minute():
+    frames = [
+        spark.Frame("net.minecraft.server.MinecraftServer", "run", 0, [20, 10], [1, 3, 5]),
+        spark.Frame("net.minecraft.network.NetworkSystem", "networkTick", 0, [8, 1], [2]),
+        spark.Frame("galaxyspace.Gen", "provideChunk", 0, [6, 0], []),
+        spark.Frame("java.lang.Thread", "sleep", 0, [2, 5], []),
+        spark.Frame("java.lang.Thread", "sleep", 0, [3, 0], []),  # inside the backup: its time, not headroom
+        spark.Frame("serverutils.task.backup.BackupTask", "execute", 0, [4, 0], [4]),
+    ]
+    windows = [spark.Window(i, 0, 60_000, 1200, 20, 1, 1, 0, 0, 0, 0, 0) for i in (1, 2)]
+    p = spark.Profile(windows=windows, threads=[spark.Thread("Server thread", frames, [0], [20, 10])])
+    view = spark.View(p, p.threads[0], [2])  # whichever minutes the view weighs: every minute
+    assert spark.parts_by_window(view) == [
+        {"": 6, "network": 2, "world generation": 6, spark.IDLE: 2, "backups": 4},
+        {"": 4, "network": 1, spark.IDLE: 5},
+    ]
+
+
 def test_client_frame_limit_is_headroom(monkeypatch):
     monkeypatch.setattr(spark, "mod_packages", lambda: {"com.gtnewhorizons.angelica": "Angelica"})
     frames = [

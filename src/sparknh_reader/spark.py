@@ -2754,6 +2754,35 @@ def _tick_parts(view: View) -> dict[str, tuple[float, dict[str, float]]]:
     return out
 
 
+def parts_by_window(view: View) -> list[dict[str, float]]:
+    """Per time window of the profile (as in profile.windows), each kind of work's time (TICK_PARTS) on the view's
+    thread, whichever windows the view weighs; time in no kind under "". Only the frames where the kind changes are
+    summed: a kind's time is what enters it there, less what leaves it for another kind below."""
+    thread, kinds = view.thread, view.kinds()
+    n = len(view.profile.windows)
+    out: list[dict[str, float]] = [defaultdict(float) for _ in range(n)]
+
+    def add(label: str, times: list[float], sign: float) -> None:
+        for c, t in enumerate(times[:n]):
+            if t:
+                out[c][label] += sign * t
+
+    stack: list[tuple[int, str]] = []
+    for r in thread.roots:
+        add("", thread.frames[r].times, 1)
+        stack.append((r, ""))
+    while stack:
+        i, parent = stack.pop()
+        found = kinds[i]
+        label = found if found and (found != IDLE or not parent) else parent  # as _tick_parts does
+        if label != parent:
+            times = thread.frames[i].times
+            add(label, times, 1)
+            add(parent, times, -1)
+        stack += [(c, label) for c in thread.frames[i].children]
+    return [{k: v for k, v in d.items() if v > 0} for d in out]
+
+
 def _mod_name(mod: str) -> str:
     return mod.replace(" (package)", "?")
 

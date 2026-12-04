@@ -15,6 +15,8 @@ SKILL = "spark-profile"
 FILES = ("SKILL.md", "spark.py")
 AGENTS = {"claude": "Claude Code", "codex": "Codex", "opencode": "OpenCode"}
 COMMAND = "spark.md"  # /spark, for the agents with a commands folder (Codex has none for its users)
+COMMAND_SOURCE = "command.md"  # its text, in this package
+VERSION_FILE = "version.txt"  # in an installed skill: the version of the reader that wrote it
 
 
 def _home() -> Path:
@@ -47,8 +49,7 @@ def _install_command(agent: str) -> Path | None:
         if path.is_file() and SKILL not in path.read_text(encoding="utf-8", errors="replace"):
             return None
         folder.mkdir(parents=True, exist_ok=True)
-        text = resources.files(__package__).joinpath("skill", "command.md").read_text(encoding="utf-8")
-        path.write_text(text, encoding="utf-8", newline="\n")
+        path.write_text(_bundled(COMMAND_SOURCE), encoding="utf-8", newline="\n")
     except OSError:
         return None
     return path
@@ -90,24 +91,63 @@ def own_checkout() -> Path | None:
     return root if f'name = "{app_name()}"' in text else None
 
 
+def _bundled(*path: str) -> str:
+    return resources.files(__package__).joinpath("skill", *path).read_text(encoding="utf-8")
+
+
+def _version() -> str:
+    from .update import current_version
+
+    return current_version()
+
+
 def _copy_files(folder: Path) -> None:
     folder.mkdir(parents=True, exist_ok=True)
-    source = resources.files(__package__).joinpath("skill")
     for name in FILES:
-        (folder / name).write_text(source.joinpath(name).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
+        (folder / name).write_text(_bundled(name), encoding="utf-8", newline="\n")
+    (folder / VERSION_FILE).write_text(_version(), encoding="utf-8")
 
 
-def refresh_installed() -> list[str]:
-    """Update the files of the skill wherever it is installed, keeping the checkout it uses. Returns those agents."""
+def state(agent: str) -> str:
+    """ "missing"; "current"; "outdated": its files differ from this reader's, written by the same or an older version
+    (a checkout's edits keep the version); "newer": a newer reader wrote them, left as they are."""
+    if not installed(agent):
+        return "missing"
+    folder = skills_dir(agent) / SKILL
+    try:
+        same = all((folder / name).read_text(encoding="utf-8") == _bundled(name) for name in FILES)
+        command = commands_dir(agent)
+        path = command / COMMAND if command else None
+        if same and path and path.is_file():
+            text = path.read_text(encoding="utf-8", errors="replace")
+            same = SKILL not in text or text == _bundled(COMMAND_SOURCE)  # a spark.md of the user's own is theirs
+        mark = folder / VERSION_FILE
+        written = mark.read_text(encoding="utf-8").strip() if mark.is_file() else ""
+    except OSError:
+        return "outdated"
+    if same:
+        return "current"
+    from .update import is_newer
+
+    return "newer" if written and is_newer(written, _version()) else "outdated"
+
+
+def update_skill(agent: str) -> None:
+    """Rewrite an installed skill's files and its /spark command with this reader's, keeping the checkout it uses."""
+    _copy_files(skills_dir(agent) / SKILL)
+    _install_command(agent)
+
+
+def refresh_outdated() -> list[str]:
+    """Update the skill wherever it is installed and outdated (see state). Returns those agents."""
     done = []
     for agent in AGENTS:
-        if installed(agent):
-            try:
-                _copy_files(skills_dir(agent) / SKILL)
-                _install_command(agent)
+        try:
+            if state(agent) == "outdated":
+                update_skill(agent)
                 done.append(agent)
-            except OSError:
-                pass
+        except OSError:
+            pass
     return done
 
 
@@ -127,23 +167,6 @@ def uninstall(agent: str) -> bool:
     except OSError:
         pass
     return True
-
-
-def refresh_if_updated(version: str, marker: Path) -> list[str]:
-    """Refresh the installed skills once per version of the reader: its instructions may have changed with it.
-    `marker` remembers the version they were last refreshed for."""
-    try:
-        if marker.read_text(encoding="utf-8") == version:
-            return []
-    except OSError:
-        pass
-    done = refresh_installed()
-    try:
-        marker.parent.mkdir(parents=True, exist_ok=True)
-        marker.write_text(version, encoding="utf-8")
-    except OSError:
-        pass
-    return done
 
 
 def install(dest: Path | None = None, agent: str = "claude") -> tuple[Path, Path | None]:

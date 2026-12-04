@@ -17,7 +17,7 @@ from PySide6.QtCore import (
     Qt,
     Signal,
 )
-from PySide6.QtGui import QColor, QFont, QPainter, QPainterPath, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat
+from PySide6.QtGui import QColor, QFont, QPainter, QPalette, QPen, QSyntaxHighlighter, QTextCharFormat
 from PySide6.QtWidgets import (
     QFrame,
     QGridLayout,
@@ -471,9 +471,10 @@ class PartsBar(QWidget):
         QToolTip.hideText()
 
 
-class Timeline(QWidget):
-    """Each minute of the recording: its slowest tick as a bar, the median tick as a line, log scale.
+class MinuteParts(QWidget):
+    """Each minute of the recording as a stacked bar of where the thread's time went, in the parts bar's colours.
 
+    A bar is the minute's time in shares, waiting outlined on top: what grew in the minutes that lagged.
     A click on a minute emits its id (None when it was the one already picked).
     """
 
@@ -484,113 +485,99 @@ class Timeline(QWidget):
         super().__init__()
         self.ink_of = ink_of
         self.profile: spark.Profile | None = None
-        self.windows: list[spark.Window] = []
+        self.columns: list[tuple[spark.Window, list[tuple[str, float, int]]]] = []  # window, (label, value, slot)
         self.selected: set[int] = set()
         self.hover = -1
         self.setMouseTracking(True)
         self.setMinimumHeight(210)
 
-    def set_profile(self, profile: spark.Profile | None, selected: list[int] | None) -> None:
+    def set_minutes(
+        self, profile: spark.Profile | None, minutes: list[dict[str, float]], slots: dict[str, int],
+        selected: list[int] | None,
+    ) -> None:  # fmt: skip
+        """`minutes`: spark.parts_by_window; `slots`: the parts bar's colour of each kind shown there (-2 waiting),
+        the others go to "other work"."""
         self.profile = profile
-        self.windows = [w for w in profile.windows if w.ticks] if profile else []
         self.selected = set(selected or ())
+        self.columns = []
+        order = sorted((s, k) for k, s in slots.items() if s >= 0)
+        for i, w in enumerate(profile.windows if profile else []):
+            if not w.ticks:
+                continue
+            parts = minutes[i] if i < len(minutes) else {}
+            scale = 100 / (sum(parts.values()) or 1)
+            shown = [(k, parts.get(k, 0.0) * scale, s) for s, k in order]
+            other = sum(v for k, v in parts.items() if k != spark.IDLE and k not in slots) * scale
+            stack = [*shown, ("other work", other, -1), (spark.IDLE, parts.get(spark.IDLE, 0.0) * scale, -2)]
+            self.columns.append((w, stack))
         self.update()
-
-    def _range(self) -> tuple[float, float]:
-        lo = min((w.mspt_median for w in self.windows if w.mspt_median > 0), default=1)
-        hi = max((w.mspt_max for w in self.windows), default=100)
-        return max(1.0, lo / 2), max(hi * 1.3, 100.0)
 
     def _plot(self) -> QRectF:
         width, height = self.width() - self.LEFT - self.RIGHT, self.height() - self.TOP - self.BOTTOM
         return QRectF(self.LEFT, self.TOP, width, height)
 
-    def _y(self, ms: float, plot: QRectF) -> float:
-        lo, hi = self._range()
-        t = (math.log10(max(ms, lo)) - math.log10(lo)) / (math.log10(hi) - math.log10(lo))
-        return plot.bottom() - t * plot.height()
+    def _y(self, value: float, plot: QRectF) -> float:
+        return plot.bottom() - value / 100 * plot.height()
 
     def _slot(self, x: float, plot: QRectF) -> int:
-        if not self.windows or not plot.left() <= x <= plot.right():
+        if not self.columns or not plot.left() <= x <= plot.right():
             return -1
-        return min(len(self.windows) - 1, int((x - plot.left()) / plot.width() * len(self.windows)))
+        return min(len(self.columns) - 1, int((x - plot.left()) / plot.width() * len(self.columns)))
 
     def paintEvent(self, event) -> None:
         c = self.ink_of()
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         plot = self._plot()
-        if not self.windows:
+        if not self.columns:
             p.setPen(c.muted)
             p.drawText(self.rect(), Qt.AlignmentFlag.AlignCenter, "No per-minute data in this profile")
             return
-        lo, hi = self._range()
-        grid = QColor(c.muted)
-        grid.setAlpha(60)
         small = p.font()
         small.setPointSizeF(small.pointSizeF() * 0.85)
         p.setFont(small)
-        drawn: list[float] = []
-        for ms in (50, 1, 10, 100, 1000, 10000, 5, 500, 5000, 50000, 2, 20, 200, 2000, 20000):  # most useful first
-            y = self._y(ms, plot)
-            if not lo <= ms <= hi or any(abs(y - d) < 18 for d in drawn):
-                continue
-            drawn.append(y)
-            budget = ms == 50
-            pen = QPen(c.fg if budget else grid, 1, Qt.PenStyle.DashLine if budget else Qt.PenStyle.SolidLine)
-            p.setPen(pen)
+        grid = QColor(c.muted)
+        grid.setAlpha(60)
+        right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
+        for value in (25, 50, 75, 100):
+            y = self._y(value, plot)
+            p.setPen(QPen(grid, 1))
             p.drawLine(QPointF(plot.left(), y), QPointF(plot.right(), y))
             p.setPen(c.muted)
-            label = f"{ms // 1000} s" if ms >= 1000 else f"{ms} ms"
-            right = Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter
-            p.drawText(QRectF(0, y - 8, self.LEFT - 6, 16), right, label)
-        n = len(self.windows)
+            p.drawText(QRectF(0, y - 8, self.LEFT - 6, 16), right, f"{value}%")
+        n = len(self.columns)
         slot = plot.width() / n
         bar = max(2.0, min(slot * 0.7, 28.0))
-        for i, w in enumerate(self.windows):
+        for i, (w, stack) in enumerate(self.columns):
             x = plot.left() + slot * i + (slot - bar) / 2
-            top = self._y(w.mspt_max, plot)
-            color = QColor(c.primary)
-            if self.selected and w.id not in self.selected:
-                color.setAlpha(80)
-            if i == self.hover:
-                color = color.lighter(125) if c.dark else color.darker(115)
-            path = QPainterPath()
-            path.addRoundedRect(QRectF(x, top, bar, plot.bottom() - top), min(3.0, bar / 2), min(3.0, bar / 2))
-            p.fillPath(path, color)
-        line = QPen(c.fg, 2)
-        p.setPen(line)
-        points = [
-            QPointF(plot.left() + slot * (i + 0.5), self._y(w.mspt_median, plot)) for i, w in enumerate(self.windows)
-        ]
-        for a, b in zip(points, points[1:], strict=False):
-            p.drawLine(a, b)
-        if n == 1:
-            p.drawEllipse(points[0], 3, 3)
+            base = 0.0
+            faded = bool(self.selected) and w.id not in self.selected
+            for _, v, s in stack:
+                if v <= 0:
+                    continue
+                rect = QRectF(x, self._y(base + v, plot), bar, max(0.5, self._y(base, plot) - self._y(base + v, plot)))
+                base += v
+                color = QColor(PartsBar._color(c, s))
+                if faded:
+                    color.setAlpha(min(color.alpha(), 70))
+                if i == self.hover:
+                    color = color.lighter(125) if c.dark else color.darker(115)
+                if s == -2:
+                    p.setPen(QPen(color, 1, Qt.PenStyle.DashLine))
+                    p.setBrush(Qt.BrushStyle.NoBrush)
+                    p.drawRect(rect.adjusted(0.5, 0.5, -0.5, -0.5))
+                else:
+                    p.setPen(Qt.PenStyle.NoPen)
+                    p.fillRect(rect, color)
         p.setPen(c.muted)
         start = self.profile.start if self.profile else 0
         marks = max(1, n // 6)
         for i in range(0, n, marks):
-            w = self.windows[i]
+            w = self.columns[i][0]
             at = spark.span_text(w.start - start) if w.start and start else str(i)
             x = plot.left() + slot * (i + 0.5)
             p.drawText(QRectF(x - 40, plot.bottom() + 4, 80, 16), Qt.AlignmentFlag.AlignCenter, at)
-        self._legend(p, c)
-
-    def _legend(self, p: QPainter, c: Ink) -> None:
-        x = float(self.LEFT)
-        metrics = p.fontMetrics()
-        for kind, text in (("bar", "slowest tick of the minute"), ("line", "median tick"), ("dash", "50 ms: 20 TPS")):
-            if kind == "bar":
-                p.fillRect(QRectF(x, 7, 8, 10), c.primary)
-            else:
-                solid = kind == "line"
-                p.setPen(QPen(c.fg, 2 if solid else 1, Qt.PenStyle.SolidLine if solid else Qt.PenStyle.DashLine))
-                p.drawLine(QPointF(x, 12), QPointF(x + 14, 12))
-            x += 20 if kind != "bar" else 14
-            p.setPen(c.muted)
-            p.drawText(QPointF(x, 16), text)
-            x += metrics.horizontalAdvance(text) + 18
+        p.drawText(QPointF(self.LEFT, 16), "each minute's time, colours as above; click a minute to see only it")
 
     def mouseMoveEvent(self, event) -> None:
         i = self._slot(event.position().x(), self._plot())
@@ -600,19 +587,15 @@ class Timeline(QWidget):
         if i < 0:
             QToolTip.hideText()
             return
-        w = self.windows[i]
+        w, stack = self.columns[i]
         start = self.profile.start if self.profile else 0
         at = spark.span_text(w.start - start) if w.start and start else "?"
-        counts = [f"{name} {n if n >= 0 else '?'}" for name, n in (
-            ("players", w.players), ("entities", w.entities), ("chunks", w.chunks),
-        )]  # fmt: skip
-        tip = (
-            f"Minute {w.id}, at {at}\n"
-            f"TPS {w.tps:.1f}, median tick {w.mspt_median:.1f} ms, slowest {w.mspt_max:.0f} ms\n"
-            f"CPU {100 * w.cpu_process:.0f}%, {', '.join(counts)}\n"
-            + ("Click: back to all minutes" if w.id in self.selected else "Click: only this minute")
-        )
-        QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+        lines = [
+            f"Minute {w.id}, at {at}: TPS {w.tps:.1f}, median tick {w.mspt_median:.1f} ms, slowest {w.mspt_max:.0f} ms"
+        ]
+        lines += [f"  {label} {v:.1f}%" for label, v, _ in reversed(stack) if v >= 0.05]
+        lines.append("Click: back to all minutes" if w.id in self.selected else "Click: only this minute")
+        QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)
 
     def leaveEvent(self, event) -> None:
         self.hover = -1
@@ -621,16 +604,18 @@ class Timeline(QWidget):
     def mousePressEvent(self, event) -> None:
         i = self._slot(event.position().x(), self._plot())
         if i >= 0:
-            wid = self.windows[i].id
+            wid = self.columns[i][0].id
             self.picked.emit(None if self.selected == {wid} else wid)
 
 
 class SlowTickChart(QWidget):
     """SparkNH's slowest ticks on the profile's time line, log scale, over bands for its minutes: when the slow ticks
-    came, and whether they bunch up. spark keeps call trees per minute, not per tick, so a click picks a minute: its id
-    is emitted (None when it was the one already picked)."""
+    came, and whether they bunch up. A click on a minute's band emits its id (None when it was the one already
+    picked); a click on a tick emits it in tick_picked, a double-click in tick_opened."""
 
     picked = Signal(object)
+    tick_picked = Signal(object)
+    tick_opened = Signal(object)
     LEFT, BOTTOM, TOP, RIGHT = 56, 22, 24, 10
 
     def __init__(self, ink_of: Callable[[], Ink]) -> None:
@@ -641,6 +626,7 @@ class SlowTickChart(QWidget):
         self.bands: list[tuple[int, float, float]] = []  # window id, start and end in ms since the profile started
         self.selected: set[int] = set()
         self.hover: spark.SlowTick | int | None = None  # a tick, or a minute's id
+        self.marked: spark.SlowTick | None = None  # the one selected in the table
         self.setMouseTracking(True)
         self.setMinimumHeight(200)
 
@@ -655,6 +641,12 @@ class SlowTickChart(QWidget):
                     start = w.start - profile.start
                     self.bands.append((w.id, start, start + (w.duration or 60_000)))
         self.selected = set(selected or ())
+        self.marked = None
+        self.update()
+
+    def mark(self, start: int | None) -> None:
+        """Ring the tick that started at `start` (ms since the profile started); None: none."""
+        self.marked = next((t for t in self.ticks if t.start == start), None) if start is not None else None
         self.update()
 
     def _span(self) -> float:
@@ -730,6 +722,9 @@ class SlowTickChart(QWidget):
             p.setBrush(color)
             p.drawEllipse(QPointF(x, y), 4 if t is self.hover else 2.5, 4 if t is self.hover else 2.5)
         p.setBrush(Qt.BrushStyle.NoBrush)
+        if (t := self.marked) is not None:
+            p.setPen(QPen(c.fg, 1.5))
+            p.drawEllipse(QPointF(self._x(t.start, plot), self._y(t.duration, plot)), 7, 7)
         p.setPen(c.muted)
         for wid, start, end in self.bands:
             if self._x(end, plot) - self._x(start, plot) >= 24:
@@ -748,7 +743,7 @@ class SlowTickChart(QWidget):
             p.drawText(QPointF(x + 14, 16), text)
             x += 14 + metrics.horizontalAdvance(text) + 18
         p.setBrush(Qt.BrushStyle.NoBrush)
-        p.drawText(QPointF(x, 16), "bands: the minutes, click one to see only it in every tab")
+        p.drawText(QPointF(x, 16), "click a tick to find it below; bands: the minutes, click one to see only it")
 
     def _at(self, pos: QPointF) -> spark.SlowTick | int | None:
         plot = self._plot()
@@ -773,11 +768,13 @@ class SlowTickChart(QWidget):
             QToolTip.hideText()
             return
         if isinstance(found, spark.SlowTick):
-            wid = spark.window_at(self.profile, found.start)
             tip = f"{found.duration:.0f} ms at {spark.span_text(found.start)}"
             tip += f", GC {found.gc} ms of it" if found.gc else ", no GC pause"
             if details := spark.tick_details_text(found):
                 tip += "\n" + details
+            tip += "\nClick: find it in the table; double-click: its calls (or its minute)"
+            QToolTip.showText(event.globalPosition().toPoint(), tip, self)
+            return
         else:
             wid = found
             mine = [t for t in self.ticks if spark.window_at(self.profile, t.start) == wid]
@@ -794,9 +791,17 @@ class SlowTickChart(QWidget):
 
     def mousePressEvent(self, event) -> None:
         found = self._at(event.position())
-        wid = spark.window_at(self.profile, found.start) if isinstance(found, spark.SlowTick) else found
-        if wid:
-            self.picked.emit(None if self.selected == {wid} else wid)
+        if isinstance(found, spark.SlowTick):
+            self.tick_picked.emit(found)
+        elif found:
+            self.picked.emit(None if self.selected == {found} else found)
+
+    def mouseDoubleClickEvent(self, event) -> None:
+        found = self._at(event.position())
+        if isinstance(found, spark.SlowTick):
+            self.tick_opened.emit(found)
+        else:
+            self.mousePressEvent(event)
 
 
 class BarDelegate(QStyledItemDelegate):

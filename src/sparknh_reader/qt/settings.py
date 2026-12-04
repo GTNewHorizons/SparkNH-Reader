@@ -216,12 +216,15 @@ class SettingsDialog(QDialog):
         column.addLayout(form)
         self.agent_states: dict[str, QLabel] = {}
         self.agent_buttons: dict[str, QPushButton] = {}
+        self.update_buttons: dict[str, QPushButton] = {}
         for agent, title in skill_install.AGENTS.items():
-            state, button = QLabel(), QPushButton()
+            state, button, renew = QLabel(), QPushButton(), QPushButton("Update")
             button.clicked.connect(lambda _=False, agent=agent: self._toggle_skill(agent))
-            self.agent_states[agent], self.agent_buttons[agent] = state, button
+            renew.clicked.connect(lambda _=False, agent=agent: self._update_skill(agent))
+            self.agent_states[agent], self.agent_buttons[agent], self.update_buttons[agent] = state, button, renew
             line = QHBoxLayout()
             line.addWidget(state, 1)
+            line.addWidget(renew)
             line.addWidget(button)
             form.addRow(title, line)
             self._show_skill(agent)
@@ -238,7 +241,13 @@ class SettingsDialog(QDialog):
             layout.addWidget(widget)
 
     def _show_skill(self, agent: str) -> None:
-        if skill_install.installed(agent):
+        found = skill_install.state(agent)
+        self.update_buttons[agent].setVisible(found == "outdated")
+        if found == "outdated":
+            state, action = "Installed, older than this app's", "Remove"
+        elif found == "newer":
+            state, action = "Installed by a newer SparkNH Reader", "Remove"
+        elif found == "current":
             state, action = "Installed", "Remove"
         else:
             state = "Not installed" if skill_install.found(agent) else "Not installed (not found on this computer)"
@@ -257,6 +266,15 @@ class SettingsDialog(QDialog):
         except OSError as e:
             QMessageBox.warning(
                 self, self.windowTitle(), f"Could not change the skill for {skill_install.AGENTS[agent]}: {e}"
+            )
+        self._show_skill(agent)
+
+    def _update_skill(self, agent: str) -> None:
+        try:
+            skill_install.update_skill(agent)
+        except OSError as e:
+            QMessageBox.warning(
+                self, self.windowTitle(), f"Could not update the skill for {skill_install.AGENTS[agent]}: {e}"
             )
         self._show_skill(agent)
 

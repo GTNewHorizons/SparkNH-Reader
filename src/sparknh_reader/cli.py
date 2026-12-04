@@ -124,6 +124,17 @@ app = typer.Typer(
 app.registered_commands += reports.registered_commands  # the reports at the top level: sparknh-reader summary ...
 
 
+@app.callback()
+def _before_any_command() -> None:
+    # The agents run this through the skill: keep its instructions in step with this version (see skill_install.state)
+    from . import skill_install
+
+    try:
+        skill_install.refresh_outdated()
+    except Exception:  # noqa: BLE001 - never in the way of a report
+        pass
+
+
 @app.command("install-skill")
 def install_skill(
     agent: Annotated[

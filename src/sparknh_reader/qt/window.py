@@ -13,7 +13,7 @@ from html import escape
 from pathlib import Path
 
 from PySide6.QtCore import QEvent, QSortFilterProxyModel, Qt, QTimer
-from PySide6.QtGui import QFontDatabase, QStandardItem, QStandardItemModel, QTextCursor
+from PySide6.QtGui import QFontDatabase, QPalette, QStandardItem, QStandardItemModel, QTextCursor
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -57,10 +57,10 @@ from .widgets import (
     CardGrid,
     Findings,
     Ink,
+    MinuteParts,
     PartsBar,
     ReportHighlighter,
     SlowTickChart,
-    Timeline,
     expand_hot,
     ink,
 )
@@ -110,6 +110,7 @@ class Digest:
     mods: list[tuple[str, float, str]]  # mod, own, its method with the most own time
     tree: spark.Merged | None
     mod_slots: dict[str, int] = field(default_factory=dict)  # the busiest mods' colours: mod -> SERIES slot
+    minutes: list[dict[str, float]] = field(default_factory=list)  # spark.parts_by_window: every minute, picked or not
 
 
 def digest(p: spark.Profile, thread: str | None, windows: list[int] | None, fold: bool = True) -> Digest:
@@ -139,7 +140,8 @@ def digest(p: spark.Profile, thread: str | None, windows: list[int] | None, fold
     tree = spark.callees(view, list(view.thread.roots), fold)
     busiest = [m for m, _, _ in mods if m not in spark.NOT_MODS][: len(MOD_SLOTS)]
     slots = {m: i for i, m in enumerate(busiest)}
-    return Digest(view, spark.findings(p, view), spark.tick_parts(view), methods, mods, tree, slots)
+    found = spark.findings(p, view)
+    return Digest(view, found, spark.tick_parts(view), methods, mods, tree, slots, spark.parts_by_window(view))
 
 
 TAGS_ROLE = Qt.ItemDataRole.UserRole + 20  # a row's tags (kind, value), first cell: what a Breakdown filters on
@@ -558,6 +560,7 @@ class SparkWindow(QWidget):
         self.digest: Digest | None = None
         self.name_ = ""
         self.thread: str | None = None
+        self.part_slots: dict[str, int] = {}  # the parts bar's colour of each kind of work it shows
         self.windows: list[int] | None = None
         self.method: str | None = None  # None: the summary
         self.up = False  # callers instead of callees
@@ -606,23 +609,33 @@ class SparkWindow(QWidget):
             top.addWidget(self.settings_button)
 
         self.threads = QComboBox()
-        self.threads.setToolTip("The thread the tabs and the report show")
+        self.threads.setToolTip(
+            "Whose calls the Call tree, Methods, Mods and the report show: a thread, or the slowest ticks' call trees."
+            "\nThe Overview's cards always cover the whole game."
+        )
         # Filled after the window is first shown: the default would keep the width it had while empty.
         self.threads.setSizeAdjustPolicy(QComboBox.SizeAdjustPolicy.AdjustToContents)
         self.threads.currentIndexChanged.connect(self._thread_picked)
+        self.default_thread = QPushButton()
+        self.default_thread.clicked.connect(lambda: self.set_scope(thread=None))
         self.minute = QLabel("All minutes")
         self.all_minutes = QPushButton("Back to all minutes")
         self.all_minutes.clicked.connect(lambda: self.set_scope(windows=None))
         self.copy_button = QPushButton()
         self.copy_button.clicked.connect(self.copy)
+        self.data_version = QLabel()
+        self.data_version.setForegroundRole(QPalette.ColorRole.PlaceholderText)
         scope = QHBoxLayout()
-        self.thread_label = QLabel("Thread")
+        self.thread_label = QLabel("Calls of")
         scope.addWidget(self.thread_label)
         scope.addWidget(self.threads)
+        scope.addWidget(self.default_thread)
         scope.addSpacing(16)
         scope.addWidget(self.minute)
         scope.addWidget(self.all_minutes)
         scope.addStretch(1)
+        scope.addWidget(self.data_version)
+        scope.addSpacing(8)
         scope.addWidget(self.copy_button)
 
         self.status = QLabel("Paste a spark link or code and press Enter, or pick a saved profile.")
@@ -674,9 +687,9 @@ class SparkWindow(QWidget):
         self.findings = Findings(self.ink)
         self.parts_title = _heading("Where the server thread goes")
         self.parts = PartsBar(self.ink)
-        self.timeline = Timeline(self.ink)
+        self.timeline = MinuteParts(self.ink)
         self.timeline.picked.connect(lambda wid: self.set_scope(windows=None if wid is None else [wid]))
-        self.timeline_title = _heading("Each minute")
+        self.timeline_title = _heading("Minute by minute")
         self.machine = QLabel()
         self.machine.setWordWrap(True)
         self.machine.setTextFormat(Qt.TextFormat.RichText)
@@ -808,6 +821,13 @@ class SparkWindow(QWidget):
         self.tick_minutes.doubleClicked.connect(lambda index: self._tick_minute(self.tick_minutes.data_at()))
         self.slow_ticks = Table(TICK_COLUMNS, self.ink)
         self.slow_ticks.doubleClicked.connect(lambda index: self._tick_picked(self.slow_ticks.data_at()))
+        self.slow_ticks.selectionModel().currentRowChanged.connect(
+            lambda now, _: self.tick_chart.mark(now.siblingAtColumn(1).data(SORT_ROLE) if now.isValid() else None)
+        )
+        self.tick_chart.tick_picked.connect(self._find_tick)
+        self.tick_chart.tick_opened.connect(
+            lambda t: self._find_tick(t) and self._tick_picked(self.slow_ticks.data_at())
+        )
         tables = QSplitter()
         tables.addWidget(Breakdown._section(_heading_small("Per minute: the listed slow ticks"), self.tick_minutes))
         tables.addWidget(Breakdown._section(_heading_small("The slowest ticks"), self.slow_ticks))
@@ -824,6 +844,17 @@ class SparkWindow(QWidget):
         split.setSizes([300, 400])
         column.addWidget(split, 1)
         self._add_tab("ticks", page, "Slow ticks")
+
+    def _find_tick(self, tick: spark.SlowTick) -> bool:
+        """Select a tick picked in the chart in the slowest ticks' table; False when the table doesn't show it."""
+        table = self.slow_ticks
+        for row in range(table.proxy.rowCount()):
+            index = table.proxy.index(row, 1)
+            if index.data(SORT_ROLE) == tick.start:
+                table.setCurrentIndex(index.siblingAtColumn(0))
+                table.scrollTo(index, QAbstractItemView.ScrollHint.PositionAtCenter)
+                return True
+        return False
 
     def _tick_minute(self, wid: object) -> None:
         if wid:
@@ -924,11 +955,31 @@ class SparkWindow(QWidget):
         for i, key in enumerate(self.tab_keys):
             self.tabs.setTabVisible(i, shown[key])
         self._enable_report_buttons()
-        self.threads.setVisible(threads)
-        self.thread_label.setVisible(threads)
+        choice = threads and (len(self.profile.threads) > 1 or bool(self.profile.tick_threads))
+        self.threads.setVisible(choice)
+        self.thread_label.setVisible(choice)
+        default = spark.pick_thread(self.profile, None).name if threads else ""
+        self.default_thread.setText(f"Back to {default}")
+        self.default_thread.setVisible(choice and bool(self.thread) and self.thread != default)
         self.copy_button.setEnabled(profile or heap)
+        self._show_data_version()
         self.all_minutes.setVisible(bool(self.windows))
         self.minute.setVisible(profile)
+
+    def _show_data_version(self) -> None:
+        upload = self.profile or self.heap
+        version = upload.sparknh_data if upload else 0
+        self.data_version.setVisible(upload is not None)
+        newer = version > spark.SPARKNH_DATA
+        self.data_version.setText(f"SparkNH data v{version}" if version else "no SparkNH data")
+        self.data_version.setStyleSheet(f"color: {self._warning_color()};" if newer else "")
+        if newer:
+            tip = spark.newer_data_note(upload)[0]
+        elif version:
+            tip = f"What SparkNH recorded in this report; this reader knows up to version {spark.SPARKNH_DATA}"
+        else:
+            tip = "Recorded by upstream spark or a SparkNH build without data versions: no SparkNH extras"
+        self.data_version.setToolTip(tip)
 
     # --- running the spark module off the Qt thread
 
@@ -1149,23 +1200,44 @@ class SparkWindow(QWidget):
     def _fill_threads(self) -> None:
         self.threads.blockSignals(True)
         self.threads.clear()
-        if self.profile is not None and self.profile.threads:
-            first = spark.pick_thread(self.profile, None)
-            weights = {t.name: sum(t.times) for t in self.profile.threads}
+        p = self.profile
+        if p is not None and p.threads:
+            first = spark.pick_thread(p, None)
+            weights = {t.name: sum(t.times) for t in p.threads}
             whole = sum(weights.values()) or 1
-            for t in [first] + [t for t in spark.busiest_threads(self.profile) if t is not first]:
-                share = f"  ({100 * weights[t.name] / whole:.0f}%)" if len(self.profile.threads) > 1 else ""
+            if p.tick_threads:
+                self._threads_heading("Threads")
+            for t in [first] + [t for t in spark.busiest_threads(p) if t is not first]:
+                share = f"  ({100 * weights[t.name] / whole:.0f}%)" if len(p.threads) > 1 else ""
                 self.threads.addItem(t.name + share, t.name)
-            if self.profile.tick_threads:  # the slowest ticks' call trees
-                self.threads.insertSeparator(self.threads.count())
-                for t in self.profile.tick_threads:
-                    self.threads.addItem(t.name, t.name)
+            if p.tick_threads:  # the slowest ticks' call trees: not threads, but read the same way
+                self._threads_heading("Slowest ticks")
+                for t in p.tick_threads:
+                    self.threads.addItem(self._tick_label(t.name, len(p.tick_threads) - 1), t.name)
+            self.threads.setCurrentIndex(self.threads.findData(first.name))
         self.threads.blockSignals(False)
+
+    def _threads_heading(self, text: str) -> None:
+        """A heading in the list of threads: not one to pick."""
+        self.threads.addItem(text)
+        item = self.threads.model().item(self.threads.count() - 1)
+        item.setFlags(Qt.ItemFlag.NoItemFlags)
+        font = item.font()
+        font.setBold(True)
+        item.setFont(font)
+
+    @staticmethod
+    def _tick_label(name: str, ticks: int) -> str:
+        """ "slow tick 3 (705 ms at 3m58s)" as "Tick #3: 705 ms at 3m58s"; the merged trees as "All 20 together"."""
+        if name == spark.SLOW_TICKS_THREAD:
+            return f"All {ticks} together"
+        head, _, rest = name.partition(" (")
+        return f"Tick #{head.rpartition(' ')[2]}: {rest.removesuffix(')')}" if rest else name
 
     # --- the thread and minutes every tab shows
 
     def _thread_picked(self, index: int) -> None:
-        if index >= 0:
+        if index >= 0 and self.threads.itemData(index):
             self.set_scope(thread=self.threads.itemData(index))
 
     def set_scope(self, **changes: object) -> None:
@@ -1176,7 +1248,8 @@ class SparkWindow(QWidget):
             setattr(self, key, value)
         if "thread" in changes:  # picked elsewhere than the thread list: show it there too
             self.threads.blockSignals(True)
-            self.threads.setCurrentIndex(max(0, self.threads.findData(self.thread)) if self.thread else 0)
+            name = self.thread or spark.pick_thread(self.profile, None).name if self.profile.threads else None
+            self.threads.setCurrentIndex(max(0, self.threads.findData(name)))
             self.threads.blockSignals(False)
         self.method, self.up, self.history = None, False, []
         profile, name, thread, windows, fold = self.profile, self.name_, self.thread, self.windows, self.fold()
@@ -1273,7 +1346,9 @@ class SparkWindow(QWidget):
         self._fill_cards(p)
         self.findings.show_findings(found.findings)
         self._fill_parts(p, found)
-        self.timeline.set_profile(p, self.windows)
+        view = found.view
+        slots = self.part_slots if view is not None and p.mode == "execution" else {}
+        self.timeline.set_minutes(p, found.minutes, slots, self.windows)
         minutes = len([w for w in p.windows if w.ticks]) >= 2  # one minute: the cards' sparklines say more
         self.timeline.setVisible(minutes)
         self.timeline_title.setVisible(minutes)
@@ -1460,10 +1535,13 @@ class SparkWindow(QWidget):
         view, whole = found.view, found.view.whole
         thread = view.thread.name.lower()
         self.parts_title.setText(f"Where the {thread} goes" + (" (slow ticks only)" if p.ticked else ""))
+        # A kind big in some minute gets its colour too, small as it is overall: backups, a world save
+        spikes = {k for m in found.minutes for k, v in m.items() if k and v >= 0.05 * (sum(m.values()) or 1)}
         shown, idle, accounted = [], [], 0.0
         for label, _ in spark.TICK_PARTS:  # colours in this fixed order; past the last colour, "other work"
             total, by_mod = found.parts.get(label, (0.0, {}))
-            if total < whole * 0.005 or (label != spark.IDLE and len(shown) == len(SERIES)):
+            small = total < whole * 0.005 and (label not in spikes or label == spark.IDLE)
+            if small or (label != spark.IDLE and len(shown) == len(SERIES)):
                 continue
             accounted += total
             mods = spark.top_mods_text(by_mod, whole, 5)
@@ -1476,6 +1554,7 @@ class SparkWindow(QWidget):
         if other >= whole * 0.005:
             shown.append(("other work", other / whole, "\nTicking worlds, players, events and the rest", -1))
         self.parts.set_parts(shown + idle)
+        self.part_slots = {label: slot for label, _, _, slot in shown + idle if slot != -1}
 
     def _machine_html(self, p: spark.Profile) -> str:
         rows = []
