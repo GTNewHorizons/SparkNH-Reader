@@ -1334,11 +1334,85 @@ class Merged:
     key: str
     total: float = 0.0
     children: dict[str, "Merged"] = field(default_factory=dict)
+    recursion: int = 0  # how many calls deep this method called itself again, folded into it (fold_recursion)
 
     def child(self, key: str) -> "Merged":
         if key not in self.children:
             self.children[key] = Merged(key)
         return self.children[key]
+
+
+FOLD_RECURSION = 3  # a method that calls itself this many calls deep somewhere is folded; shallower ones stay
+
+
+def _recursive_keys(top: Merged) -> set[str]:
+    """The methods that call themselves FOLD_RECURSION calls deep or more on some path."""
+    found: set[str] = set()
+    on_path: dict[str, int] = {}
+
+    def walk(node: Merged) -> None:
+        for c in node.children.values():
+            n = on_path.get(c.key, 0)
+            if n >= FOLD_RECURSION:
+                found.add(c.key)
+            on_path[c.key] = n + 1
+            walk(c)
+            on_path[c.key] = n
+
+    walk(top)
+    return found
+
+
+def fold_recursion(top: Merged) -> Merged:
+    """The tree with a deep recursion as one row instead of hundreds: a call back into a method above it (directly
+    or through others) is folded into that method. Time stays counted once: what the inner call takes leaves the
+    frames between and goes to the outer method, whose children are the inner's."""
+    folded = _recursive_keys(top)
+    if not folded:
+        return top
+    out = Merged(top.key, top.total)
+    path: list[Merged] = [out]
+    deep: list[int] = [0]  # per node on path: how many inner calls of it are folded on the way down here
+    where: dict[str, int] = {}  # a folded method on the path -> its index there
+
+    def walk(node: Merged) -> None:
+        for c in node.children.values():
+            j = where.get(c.key) if c.key in folded else None
+            if j is None:
+                f = path[-1].child(c.key)
+                f.total += c.total
+                if c.key in folded:
+                    where[c.key] = len(path)
+                path.append(f)
+                deep.append(0)
+                walk(c)
+                if c.key in folded:
+                    del where[c.key]
+                path.pop()
+                deep.pop()
+                continue
+            for between in path[j + 1 :]:
+                between.total -= c.total
+            cut, cut_deep = path[j + 1 :], deep[j + 1 :]
+            del path[j + 1 :], deep[j + 1 :]
+            for f in cut:
+                where.pop(f.key, None)
+            deep[j] += 1
+            path[j].recursion = max(path[j].recursion, deep[j])
+            walk(c)
+            deep[j] -= 1
+            for f in cut:
+                if f.key in folded:
+                    where[f.key] = len(path)
+                path.append(f)
+            deep.extend(cut_deep)
+
+    walk(top)
+    return out
+
+
+def recursion_note(node: Merged) -> str:
+    return f" (calls itself, {node.recursion} deep)" if node.recursion else ""
 
 
 def callees(view: View, starts: list[int]) -> Merged:
@@ -1354,7 +1428,7 @@ def callees(view: View, starts: list[int]) -> Merged:
     for i in starts:
         add(top.child(frames[i].key), i)
     top.total = sum(n.total for n in top.children.values())
-    return top
+    return fold_recursion(top)
 
 
 def callers(view: View, starts: list[int]) -> Merged:
@@ -1370,7 +1444,7 @@ def callers(view: View, starts: list[int]) -> Merged:
             node.total += weight
             p = view.parent[p]
     top.total = sum(n.total for n in top.children.values())
-    return top
+    return fold_recursion(top)
 
 
 # --- report --------------------------------------------------------------------------------------------
@@ -2066,7 +2140,7 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
         for i in sorted(keep):
             if i - last > 1:
                 parts.append(f"... {i - last - 1} frames ...")
-            parts.append(name(keys[i], prev))
+            parts.append(name(keys[i], prev) + recursion_note(chain[i]))
             prev, last = mod(keys[i]), i
         return " > ".join(parts)
 
@@ -2087,7 +2161,7 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
             for n, frame_node in enumerate(chain):
                 mark = "< " if n else ""
                 line = f"{_pct(frame_node.total, view.whole)} {amount(p, frame_node.total):>8}  {indent}{mark}"
-                lines.append(line + name(frame_node.key, prev))
+                lines.append(line + name(frame_node.key, prev) + recursion_note(frame_node))
                 prev = mod(frame_node.key)
         else:
             rest = last.total - sum(c.total for c in last.children.values())

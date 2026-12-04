@@ -935,7 +935,7 @@ class CallTreeModel(QAbstractItemModel):
         return ""
 
     def label(self, node: _Node) -> str:
-        names = [spark.short_name(m.key) for m in node.chain]
+        names = [spark.short_name(m.key) + spark.recursion_note(m) for m in node.chain]
         sep = " < " if self.up else " > "
         if len(names) > 3:
             names = [names[0], f"... {len(names) - 2} frames ...", names[-1]]

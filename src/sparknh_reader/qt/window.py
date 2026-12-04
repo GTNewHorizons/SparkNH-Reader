@@ -5,7 +5,7 @@ The text report is the one `sparknh-reader summary` prints, read line by line wi
 """
 
 import asyncio
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from html import escape
@@ -259,14 +259,86 @@ class Report(QPlainTextEdit):
 
 
 class CallTree(QTreeView):
-    """The call tree; t and c ask what the method on the current row calls, or who calls it."""
+    """The call tree; t and c ask what the method on the current row calls, or who calls it.
+
+    The method column fills the view, and grows past it (with a scroll bar) so that rows deep in a recursion keep
+    MIN_TEXT of their name; a long name is cut on the left, so the method the row opens stays in view."""
+
+    MIN_TEXT = 280
 
     def __init__(self, on_key: Callable[[str], bool]) -> None:
         super().__init__()
         self.on_key = on_key
+        self.dragged = 0  # the method column's width as last dragged, a floor for fit
+        self._fitting = False
+        self._fit_timer = QTimer(self, singleShot=True, interval=0, timeout=self.fit)  # once for many expansions
         self.setUniformRowHeights(True)
         self.setAlternatingRowColors(True)
         self.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.setTextElideMode(Qt.TextElideMode.ElideLeft)
+        self.setHorizontalScrollMode(QAbstractItemView.ScrollMode.ScrollPerPixel)
+        header = self.header()
+        header.setStretchLastSection(False)
+        header.sectionResized.connect(self._resized)
+        self.expanded.connect(self._fit_later)
+        self.collapsed.connect(self._fit_later)
+
+    def setModel(self, model) -> None:  # type: ignore[override]
+        super().setModel(model)
+        header = self.header()
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Interactive)
+        for col in range(1, header.count()):
+            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
+        self._fit_later()
+
+    def _fit_later(self, *_) -> None:
+        self._fit_timer.start()  # also after the other columns have taken their new widths
+
+    def fit(self) -> None:
+        model, header = self.model(), self.header()
+        if model is None or not header.count():
+            return
+        depth, index = 0, model.index(0, 0)
+        while index.isValid():
+            if self.isExpanded(index):
+                level, up = 2, index.parent()
+                while up.isValid():
+                    level, up = level + 1, up.parent()
+                depth = max(depth, level)
+            index = self.indexBelow(index)
+        others = sum(header.sectionSize(col) for col in range(1, header.count()))
+        width = max(self.viewport().width() - others, depth * self.indentation() + self.MIN_TEXT, self.dragged)
+        if width != header.sectionSize(0):
+            self._fitting = True
+            header.resizeSection(0, width)
+            self._fitting = False
+
+    def _resized(self, col: int, _old: int, new: int) -> None:
+        if col == 0 and not self._fitting:
+            self.dragged = new
+        elif col and not self._fitting:
+            self._fit_later()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        self.fit()
+
+    def currentChanged(self, current, previous) -> None:
+        super().currentChanged(current, previous)
+        if not current.isValid():
+            return
+        bar, margin = self.horizontalScrollBar(), 3 * self.indentation()
+        left = self.visualRect(current.siblingAtColumn(0)).left()  # where the row's name starts, in the viewport
+        if left < margin or left > self.viewport().width() // 2:
+            bar.setValue(max(0, bar.value() + left - margin))
+
+    def collapse_below(self, index) -> None:
+        model = self.model()
+        for row in range(model.rowCount(index)):
+            child = model.index(row, 0, index)
+            if self.isExpanded(child):
+                self.collapse_below(child)
+        self.collapse(index)
 
     def keyPressEvent(self, event) -> None:
         text = event.text()
@@ -1619,11 +1691,6 @@ class SparkWindow(QWidget):
         self.focus = focus
         model = CallTreeModel(top, view, up, found.mod_slots)
         self.tree.setModel(model)
-        header = self.tree.header()
-        header.setStretchLastSection(False)
-        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
-        for col in range(1, len(model.COLUMNS)):
-            header.setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         expand_hot(self.tree, model, 0.05 if focus is None else 0.01)
 
     def _focus_find(self, up: bool) -> None:
@@ -1656,17 +1723,29 @@ class SparkWindow(QWidget):
             self.tree.setFocus()
 
     def _tree_menu(self, pos) -> None:
+        index = self.tree.indexAt(pos).siblingAtColumn(0)
         method = self._tree_method()
-        if method:
-            self._menu_for(method, self.tree.viewport().mapToGlobal(pos))
+        if not index.isValid() or not method:
+            return
+        tree, model = self.tree, self.tree.model()
+        branch = [
+            ("Expand all below	*", lambda: tree.expandRecursively(index)),
+            ("Collapse all below", lambda: tree.collapse_below(index)),
+            ("Collapse everything", tree.collapseAll),
+        ]
+        self._menu_for(method, tree.viewport().mapToGlobal(pos), branch if model.hasChildren(index) else branch[2:])
 
     def _method_menu(self, table: Table, pos) -> None:
         method = table.data_at(table.indexAt(pos).row()) if table.indexAt(pos).isValid() else None
         if isinstance(method, str):
             self._menu_for(method, table.viewport().mapToGlobal(pos))
 
-    def _menu_for(self, method: str, where) -> None:
+    def _menu_for(self, method: str, where, first: Sequence[tuple[str, Callable[[], object]]] = ()) -> None:
         menu = QMenu(self)
+        for text, act in first:
+            menu.addAction(text, act)
+        if first:
+            menu.addSeparator()
         menu.addAction("What it calls", lambda: self._method_action(method, False))
         menu.addAction("Who calls it", lambda: self._method_action(method, True))
         menu.addSeparator()
