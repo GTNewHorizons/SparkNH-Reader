@@ -168,6 +168,9 @@ def update_command(
 
     from . import update
 
+    if update.from_source():  # its version is the last sync's, not what the checkout holds
+        out.print("sparknh-reader is running from source (a checkout): pull to update it.")
+        raise typer.Exit(0 if check else 1)
     release, reached = update.check_now()
     if not reached:
         err.print(f"[bold red]{update.NOT_FOUND}")

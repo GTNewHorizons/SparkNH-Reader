@@ -165,6 +165,10 @@ def test_the_helper_waits_runs_and_reports(tmp_path, monkeypatch):
 
 def test_cli_update(monkeypatch):
     runner = CliRunner()
+    monkeypatch.setattr(update, "from_source", lambda: True)
+    res = runner.invoke(app, ["update", "--check"])
+    assert res.exit_code == 0 and "running from source" in res.output
+    monkeypatch.setattr(update, "from_source", lambda: False)
     monkeypatch.setattr(update, "current_version", lambda: "1.0.0")
     res = runner.invoke(app, ["update"])
     assert res.exit_code == 1 and "Found no release" in res.output

@@ -838,6 +838,9 @@ class BarDelegate(QStyledItemDelegate):
         size = super().sizeHint(option, index)
         if index.data(BAR_ROLE) is not None:
             size.setWidth(size.width() + self.BAR + 10)
+        badge = index.data(FOLDED_ROLE)
+        if badge:
+            size.setWidth(size.width() + option.fontMetrics.horizontalAdvance(badge) + 24)
         return size
 
     def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:

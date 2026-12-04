@@ -261,10 +261,10 @@ class Report(QPlainTextEdit):
 class CallTree(QTreeView):
     """The call tree; t and c ask what the method on the current row calls, or who calls it.
 
-    The method column fills the view, and grows past it (with a scroll bar) so that rows deep in a recursion keep
-    MIN_TEXT of their name; a long name is cut on the left, so the method the row opens stays in view."""
+    The method column fills the view, and grows past it (with a scroll bar) so that deep rows keep their name, up to
+    MAX_TEXT of it; a longer name is cut on the left, so the method the row opens stays in view."""
 
-    MIN_TEXT = 280
+    MAX_TEXT = 640
 
     def __init__(self, on_key: Callable[[str], bool]) -> None:
         super().__init__()
@@ -298,16 +298,17 @@ class CallTree(QTreeView):
         model, header = self.model(), self.header()
         if model is None or not header.count():
             return
-        depth, index = 0, model.index(0, 0)
-        while index.isValid():
+        need, levels, index = 0, {}, model.index(0, 0)
+        while index.isValid():  # the rows shown, each at its depth: where its name would end
+            parent = index.parent()
+            level = levels[parent.internalId()] + 1 if parent.isValid() else 1
             if self.isExpanded(index):
-                level, up = 2, index.parent()
-                while up.isValid():
-                    level, up = level + 1, up.parent()
-                depth = max(depth, level)
+                levels[index.internalId()] = level
+            name = min(self.sizeHintForIndex(index).width(), self.MAX_TEXT)
+            need = max(need, level * self.indentation() + name + 8)
             index = self.indexBelow(index)
         others = sum(header.sectionSize(col) for col in range(1, header.count()))
-        width = max(self.viewport().width() - others, depth * self.indentation() + self.MIN_TEXT, self.dragged)
+        width = max(self.viewport().width() - others, need, self.dragged)
         if width != header.sectionSize(0):
             self._fitting = True
             header.resizeSection(0, width)
@@ -323,14 +324,17 @@ class CallTree(QTreeView):
         super().resizeEvent(event)
         self.fit()
 
-    def currentChanged(self, current, previous) -> None:
-        super().currentChanged(current, previous)
-        if not current.isValid():
-            return
-        bar, margin = self.horizontalScrollBar(), 3 * self.indentation()
-        left = self.visualRect(current.siblingAtColumn(0)).left()  # where the row's name starts, in the viewport
-        if left < margin or left > self.viewport().width() // 2:
-            bar.setValue(max(0, bar.value() + left - margin))
+    def scrollTo(self, index, hint=QAbstractItemView.ScrollHint.EnsureVisible) -> None:  # type: ignore[override]
+        """Up and down as Qt does; sideways only when the row's name is out of view (Qt would go back to the left
+        edge of the method column, wider than the view)."""
+        bar = self.horizontalScrollBar()
+        keep = bar.value()
+        super().scrollTo(index, hint)
+        bar.setValue(keep)
+        if index.isValid():
+            left = self.visualRect(index.siblingAtColumn(0)).left()  # where the row's name starts, in the viewport
+            if left < 0 or left > self.viewport().width() - 120:
+                bar.setValue(max(0, keep + left - 3 * self.indentation()))
 
     def collapse_below(self, index) -> None:
         model = self.model()
