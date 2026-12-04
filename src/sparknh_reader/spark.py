@@ -5,6 +5,7 @@ fields used here are read, by number, so profiles from newer spark versions stil
 """
 
 import csv
+import gzip
 import re
 import struct
 import tomllib
@@ -856,7 +857,21 @@ def _merged_entries(rows: list["_Msg"]) -> list[HeapEntry]:
     return list(out.values())
 
 
+_GZIP = bytes((0x1F, 0x8B))  # how a gzip file starts
+
+
+def unpack(data: bytes) -> bytes:
+    """A saved upload as spark wrote it: saved ones are gzipped (as the server sends them), older ones are not."""
+    if data[:2] != _GZIP:
+        return data
+    try:
+        return gzip.decompress(data)
+    except (OSError, EOFError) as e:
+        raise ProfileError(f"the file is damaged (cut short?): {e}") from e
+
+
 def parse_upload(data: bytes) -> "Profile | Heap":
+    data = unpack(data)
     kind = kind_of(data)
     if kind == "heap":
         return parse_heap(data)
@@ -883,7 +898,7 @@ def _saved(path: Path, mtime: float) -> Saved:
     kind = kinds.get(path.suffix, "profile")
     recorded = length = 0
     try:
-        meta = _Msg(path.read_bytes()).msg(1)  # only the top level is decoded: cheap even for big profiles
+        meta = _Msg(unpack(path.read_bytes())).msg(1)  # only the top level is decoded: cheap even for big profiles
         if kind == "profile":
             recorded, length = meta.int(2), max(0, meta.int(11) - meta.int(2))
         else:
@@ -956,9 +971,11 @@ def load(source: str, refresh: bool = False) -> "tuple[Profile | Heap, str]":
                 return parse_upload((folder / f"{code}{ext}").read_bytes()), code
     data = _download(code)
     upload = parse_upload(data)  # only keep what parses
+    kind = "heap" if isinstance(upload, Heap) else "health" if upload.health else "sampler"
     try:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / f"{code}{_EXTENSIONS[kind_of(data)]}").write_bytes(data)
+        packed = data if data[:2] == _GZIP else gzip.compress(data, 6)  # a tenth of the size
+        (folder / f"{code}{_EXTENSIONS[kind]}").write_bytes(packed)
     except OSError:
         pass
     return upload, code
@@ -1051,7 +1068,9 @@ def _renamed_cause(cause: str, rename: Callable[[str], str]) -> str:
 
 
 def _download(code: str) -> bytes:
-    req = urllib.request.Request(DATA_URL.format(code=code), headers={"User-Agent": app_name()})
+    """The upload, gzipped when the server sends it so (it stores them so: a tenth of the size)."""
+    headers = {"User-Agent": app_name(), "Accept-Encoding": "gzip"}
+    req = urllib.request.Request(DATA_URL.format(code=code), headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=60) as resp:
             kind = resp.headers.get("Content-Type", "")

@@ -278,7 +278,11 @@ def test_sources(tmp_path, monkeypatch):
     p, name = spark.load("https://spark.lucko.me/AbCdEf1234")
     assert name == "AbCdEf1234" and p.platform == "Forge"
     spark.load("AbCdEf1234")  # saved copy
-    assert downloads == ["AbCdEf1234"] and (tmp_path / "cache" / "spark" / "AbCdEf1234.sparkprofile").is_file()
+    saved = tmp_path / "cache" / "spark" / "AbCdEf1234.sparkprofile"
+    assert downloads == ["AbCdEf1234"] and saved.read_bytes()[:2] == spark._GZIP  # kept gzipped
+    assert spark.saved_info(saved).recorded == spark.load(str(saved))[0].start
+    saved.write_bytes(profile_bytes())  # saved before they were gzipped
+    assert spark.load("AbCdEf1234")[0].platform == "Forge"
 
     with pytest.raises(spark.ProfileError, match="not a spark sampler"):
         spark.parse(blob(1, b""))
