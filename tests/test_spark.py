@@ -706,10 +706,10 @@ def mods(field: int) -> bytes:
 
 def gtnh_profile(
     mode: int = 0, metrics: bytes = b"", sparknh_data: int = 1, tiles: bytes = b"", chunk_loads: bytes = b"",
-    slow_ticks: bytes = b"", forced: bytes = b"",
+    slow_ticks: bytes = b"", forced: bytes = b"", frames: list[bytes] | None = None,
 ) -> bytes:  # fmt: skip
     platform, stats, system = gtnh_meta(sparknh_data, tiles, forced)
-    frames = [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
+    frames = frames or [frame("x.Main", "run", [6_000, 6_000], [1]), frame("a.Lock", "take", [6_000, 6_000], [])]
     thread = blob(1, "Server thread") + b"".join(blob(3, f) for f in frames) + doubles(4, [6_000] * 2) + ints(5, [0])
     meta = num(2, START) + num(3, 10) + blob(7, platform) + blob(8, stats) + blob(9, system)
     meta += num(11, START + 120_000) + mods(13) + num(15, mode) + num(16, 1)
@@ -912,6 +912,40 @@ def test_world_save_rhythm():
     churned = spark.summary(spark.parse(both), "a")
     assert '(see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' in churned
     assert "chunk loaders on those chunks stop that churn" in churned and "Writing the changed" not in churned
+
+
+def test_fixed_interval_rhythm():
+    def stats(starts: list[float], ms: list[float]) -> spark.SlowTicks:
+        return spark.SlowTicks(listed=[spark.SlowTick(int(t), d, 0) for t, d in zip(starts, ms, strict=True)])
+
+    # gRReK2fmEo: GT's ME output hatches every 41 ticks, the start wandering with each tick's length and catch-up
+    beat = [i * 2050 + (i * 37 % 90) for i in range(30)]
+    lengths = [250 + i * 53 % 250 for i in range(30)]
+    noise = [11_400, 34_000]  # two unrelated spikes
+    r = spark.tick_rhythm(stats(beat + noise, lengths + [150, 400]))
+    assert r and 1950 <= r.every <= 2150 and r.beats >= 25 and r.gaps == 31
+    caught_up = stats([0, 300, 2050, 4100, 4380, 6150, 8200, 10250, 12300, 14350], [250, 60, 300] + [300] * 7)
+    assert spark.tick_rhythm(caught_up).gaps == 7  # a short tick right after a long one is part of it
+    assert spark.tick_rhythm(stats(beat[:6], lengths[:6])) is None  # 5 gaps could be chance
+    assert spark.tick_rhythm(stats(beat, [80] * 30)) is None  # under 100 ms
+    rand = [0, 700, 3100, 3500, 8000, 9100, 9900, 14000, 15300, 21000, 21800, 26000, 30500, 31000, 36000]
+    assert spark.tick_rhythm(stats(rand, [300] * len(rand))) is None  # no interval to point at
+    saves = [i * 45_000 for i in range(8)]
+    assert spark.tick_rhythm(stats(saves, [300] * 8)) is None  # the world save has its own finding
+
+    listed = ints(8, beat) + floats(9, lengths) + ints(10, [0] * 30)
+    p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + listed))
+    text = spark.summary(p, "abc")
+    assert "A long tick every 2.05 s, about 41 ticks at 20 TPS (29 of the 29 gaps" in text
+    assert "something runs on a fixed interval. Mods run timers like that per machine" in text
+    hatch = "gregtech.common.tileentities.machines.outputme.base.MTEHatchOutputMEBase"
+    frames = [
+        frame("x.Main", "run", [6_000, 6_000], [1, 2]),
+        frame("a.Lock", "take", [5_000, 5_000], []),
+        frame(hatch, "flushCachedStack", [1_000, 1_000], []),
+    ]
+    gt = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + listed, frames=frames)), "a")
+    assert "GregTech's ME output buses and hatches (MTEHatchOutputMEBase.flushCachedStack, 16.7% of the server" in gt
 
 
 def test_slow_ticks():

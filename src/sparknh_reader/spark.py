@@ -531,6 +531,8 @@ FORCED_CHUNKS = 1000  # a findings threshold: chunks kept loaded by chunk loadin
 TICK_SPIKE_MS = 1000  # a findings threshold: a tick this long is a freeze players notice
 SAVE_SPIKE_MS = 200  # slow ticks this long are checked for the world save's rhythm
 SAVE_EVERY_MS = 45_000  # Minecraft saves every world every 900 ticks: 45 s at 20 TPS, longer when it lags
+RHYTHM_SPIKE_MS = 100  # slow ticks this long are checked for a fixed interval between them
+ME_OUTPUT_FLUSH = "gregtech.common.tileentities.machines.outputme.base.MTEHatchOutputMEBase.flushCachedStack"
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
 SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
@@ -2278,6 +2280,42 @@ def save_rhythm(st: SlowTicks) -> list[int]:
     return best if steady and len(best) >= 4 and len(best) * 2 >= len(spikes) else []
 
 
+@dataclass
+class Rhythm:
+    every: float  # ms between the long ticks
+    beats: int  # gaps of that length
+    gaps: int  # all gaps between long ticks
+    typical: float  # median length of the long ticks, ms
+
+
+def tick_rhythm(st: SlowTicks) -> Rhythm | None:
+    """Long slow ticks that keep coming a fixed interval apart: 6 gaps or more of one length (within 10%), at least
+    half of all gaps. A tick that starts right after another (catching up) is part of it. Intervals close to the
+    world save's are left to save_rhythm."""
+    spikes: list[list[float]] = []  # [start, end]
+    for t in sorted((t for t in st.listed if t.duration >= max(RHYTHM_SPIKE_MS, st.threshold)), key=lambda t: t.start):
+        if spikes and t.start < spikes[-1][1] + 100:
+            spikes[-1][1] = max(spikes[-1][1], t.start + t.duration)
+        else:
+            spikes.append([t.start, t.start + t.duration])
+    gaps = sorted(b[0] - a[0] for a, b in zip(spikes, spikes[1:], strict=False))
+    lo, hi, j = 0, 0, 0
+    for i, gap in enumerate(gaps):  # the most gaps in one window from a gap to 10% (at least 100 ms) longer
+        j = max(j, i)
+        while j < len(gaps) and gaps[j] <= max(gap * 1.1, gap + 100):
+            j += 1
+        if j - i > hi - lo:
+            lo, hi = i, j
+    beats = gaps[lo:hi]
+    if len(beats) < 6 or len(beats) * 2 < len(gaps):
+        return None
+    every = sum(beats) / len(beats)
+    if every >= SAVE_EVERY_MS * 0.9:
+        return None
+    lengths = sorted(end - start for start, end in spikes)
+    return Rhythm(every, len(beats), len(gaps), lengths[len(lengths) // 2])
+
+
 def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     """SparkNH's slow ticks: the slowest ticks of the profile, with the GC pauses in each."""
     st = p.slow_ticks
@@ -2761,6 +2799,27 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
         warn.append(
             f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from {span_text(saves[0])}):"
             f" Minecraft's world save, every 900 ticks.{why}"
+        )
+    if st and not p.client and (r := tick_rhythm(st)):
+        ticks = round(r.every / 50)
+        cause = (
+            " Mods run timers like that per machine, counted from when its chunk loaded, so machines loaded together"
+            " (chunk loaders at server start) all fire in the same tick"
+        )
+        flush = view.total_by_method().get(ME_OUTPUT_FLUSH, 0.0) if view else 0.0
+        if flush >= 0.01 * view.whole and ticks >= 38:
+            of = "of the slow ticks" if p.ticked else f"of the {view.thread.name.lower()}'s time"
+            cause = (
+                " GregTech's ME output buses and hatches (MTEHatchOutputMEBase.flushCachedStack,"
+                f" {_pct(flush, view.whole).strip()} {of}) push their contents into AE2 every"
+                " refresh interval + 1 tick (41 by default), counted from when their chunk loaded: those loaded"
+                " together (chunk loaders at server start) push in the same tick. A longer interval in the hatch GUI"
+                " makes the stutter rarer"
+            )
+        warn.append(
+            f"A long tick every {r.every / 1000:.3g} s, about {ticks} ticks at 20 TPS ({r.beats} of the {r.gaps} gaps"
+            f" between ticks of {RHYTHM_SPIKE_MS} ms or more; typically"
+            f" {ms_text(r.typical)}): something runs on a fixed interval.{cause}"
         )
     if st and st.slow_gc >= 1000 and st.slow_gc >= 0.5 * st.slow_time:
         warn.append(
