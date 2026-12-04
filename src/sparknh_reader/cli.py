@@ -33,7 +33,7 @@ WindowOpt = Annotated[
 ]
 RefreshOpt = Annotated[bool, typer.Option("--refresh", help="Download again instead of using the saved copy.")]
 FoldOpt = Annotated[
-    bool, typer.Option("--fold/--no-fold", help="Fold a method that calls itself 3+ calls deep into one line.")
+    bool, typer.Option("--fold/--no-fold", help="Fold a method calling itself more than 10 calls deep into one line.")
 ]
 
 

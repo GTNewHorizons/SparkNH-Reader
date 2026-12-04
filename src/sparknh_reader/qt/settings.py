@@ -52,7 +52,7 @@ class Settings:
     font_size: int = 0  # 0: the theme module's default
     keys: dict[str, str] = field(default_factory=dict)
     check_updates: bool = True  # at start, at most once a day
-    fold_recursion: bool = True  # a method calling itself 3+ calls deep is one row in call trees
+    fold_recursion: bool = True  # a method calling itself more than 10 calls deep is one row in call trees
 
 
 def load_settings(path: Path) -> tuple[Settings, list[str]]:
@@ -150,7 +150,7 @@ class SettingsDialog(QDialog):
         form = QFormLayout(look)
         form.addRow("Theme", self.theme)
         form.addRow("Text size", self.font_size)
-        self.fold_recursion = QCheckBox("Fold a method that calls itself 3 or more calls deep into one row")
+        self.fold_recursion = QCheckBox("Fold a method that calls itself more than 10 calls deep into one row")
         self.fold_recursion.setToolTip("In call trees and reports; off, each call of a recursion gets its own row")
         self.fold_recursion.setChecked(settings.fold_recursion)
         form.addRow("Call trees", self.fold_recursion)

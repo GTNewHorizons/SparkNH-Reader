@@ -1342,7 +1342,7 @@ class Merged:
         return self.children[key]
 
 
-FOLD_RECURSION = 3  # a method that calls itself this many calls deep somewhere is folded; shallower ones stay
+FOLD_RECURSION = 11  # a method that calls itself this many calls deep somewhere is folded; shallower ones stay
 
 
 def _recursive_keys(top: Merged) -> set[str]:

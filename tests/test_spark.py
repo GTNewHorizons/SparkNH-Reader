@@ -208,16 +208,16 @@ def test_deep_recursion_folds_into_one_row():
             node = spark.Merged(key, node.total + own, {node.key: node})
         return node
 
-    run = chain(["run", "a", "b", "a", "b", "a", "b", "a", "b"], 1)  # a and b call each other 3 deep
+    run = chain(["run", *"ab" * 12], 1)  # a and b call each other 11 deep
     top = spark.fold_recursion(spark.Merged("", run.total, {"run": run}))
     a = top.children["run"].children["a"]
-    assert a.recursion == 3 and a.total == 9 and set(a.children) == {"b"}
+    assert a.recursion == 11 and a.total == 25 and set(a.children) == {"b"}
     b = a.children["b"]
-    assert b.total == 5 and b.children["leaf"].total == 1  # its own 4 and the leaf; the inner a went up to a
+    assert b.total == 13 and b.children["leaf"].total == 1  # its own 12 and the leaf; the inner a went up to a
     assert top.total == run.total
 
-    shallow = chain(["run", "a", "a", "a"], 1)  # 2 deep: left as it is
-    assert spark.fold_recursion(spark.Merged("", 5, {"run": shallow})).children["run"] is shallow
+    shallow = chain(["run", *"a" * 11], 1)  # 10 deep: left as it is
+    assert spark.fold_recursion(spark.Merged("", 13, {"run": shallow})).children["run"] is shallow
 
 
 def test_summary_report(profile):
