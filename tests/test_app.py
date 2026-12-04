@@ -112,6 +112,19 @@ def test_settings_dialog(tmp_path):
     )
 
 
+def test_check_now_is_off_when_running_from_source(tmp_path, monkeypatch):
+    from sparknh_reader import update
+    from sparknh_reader.qt import settings as config
+
+    QApplication.instance() or QApplication([])
+    for source in (True, False):
+        monkeypatch.setattr(update, "from_source", lambda source=source: source)
+        dialog = config.SettingsDialog(
+            config.Settings(), tmp_path / "c.toml", tmp_path / "cache", check_now=lambda: None
+        )
+        assert dialog.check_now.isEnabled() is not source
+
+
 def test_the_cog_applies_and_saves_the_settings(tmp_path, monkeypatch):
     monkeypatch.setattr(spark, "load", lambda source, refresh=False: (spark.parse(profile_bytes()), source))
     path = tmp_path / "config.toml"

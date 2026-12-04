@@ -1412,7 +1412,7 @@ def fold_recursion(top: Merged) -> Merged:
 
 
 def recursion_note(node: Merged) -> str:
-    return f" (calls itself, {node.recursion} deep)" if node.recursion else ""
+    return f" (recursion folded: calls itself {node.recursion} deep)" if node.recursion else ""
 
 
 def callees(view: View, starts: list[int]) -> Merged:

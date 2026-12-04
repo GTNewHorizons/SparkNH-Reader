@@ -190,6 +190,9 @@ class SettingsDialog(QDialog):
         if check_now is not None:
             self.check_now = QPushButton("Check now")
             self.check_now.clicked.connect(check_now)
+            if update.from_source():
+                self.check_now.setEnabled(False)
+                self.check_now.setToolTip("Running from source: pull to update")
             row.addWidget(self.check_now)
 
         agents = QGroupBox("Coding agents")

@@ -23,6 +23,7 @@ from PySide6.QtWidgets import (
     QGridLayout,
     QHBoxLayout,
     QLabel,
+    QStyle,
     QStyledItemDelegate,
     QStyleOptionViewItem,
     QToolTip,
@@ -49,6 +50,7 @@ SORT_ROLE = Qt.ItemDataRole.UserRole + 11
 HEAT_ROLE = Qt.ItemDataRole.UserRole + 12  # a share of the thread, 0..1: 5% and more stands out, 10% more so
 MOD_ROLE = Qt.ItemDataRole.UserRole + 13  # the colour slot of a mod (the busiest ones get one each)
 MUTED_ROLE = Qt.ItemDataRole.UserRole + 14  # greyed: Minecraft, Forge and Java rather than a mod
+FOLDED_ROLE = Qt.ItemDataRole.UserRole + 15  # the badge of a row with a recursion folded into it
 MOD_SLOTS = (0, 2, 4, 6, 5)  # the SERIES colours mods get: not the orange and amber that mean "look at this"
 OK, WARN, BAD = "ok", "warn", "bad"
 
@@ -839,6 +841,10 @@ class BarDelegate(QStyledItemDelegate):
         return size
 
     def paint(self, painter, option: QStyleOptionViewItem, index: QModelIndex | QPersistentModelIndex) -> None:
+        badge = index.data(FOLDED_ROLE)
+        if badge:
+            self._paint_badge(painter, option, index, badge)
+            return
         share = index.data(BAR_ROLE)
         if share is not None:
             c, _ = self.colors()
@@ -861,6 +867,29 @@ class BarDelegate(QStyledItemDelegate):
             painter.restore()
             return
         super().paint(painter, option, index)
+
+    def _paint_badge(self, painter, option: QStyleOptionViewItem, index, badge: str) -> None:
+        """The cell's text, and a pill at its right end saying what was folded into the row."""
+        c, _ = self.colors()
+        metrics = option.fontMetrics
+        width, height = metrics.horizontalAdvance(badge) + 14, metrics.height() + 2
+        pill = QRectF(option.rect.right() - width - 4, option.rect.center().y() - height / 2 + 0.5, width, height)
+        text = QStyleOptionViewItem(option)
+        text.rect.setRight(int(pill.left()) - 6)
+        super().paint(painter, text, index)
+        painter.save()
+        if option.state & QStyle.StateFlag.State_Selected:
+            gap = option.rect.adjusted(text.rect.right() - option.rect.right() + 1, 0, 0, 0)
+            painter.fillRect(gap, option.palette.highlight())
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        fill = QColor(c.primary)
+        fill.setAlpha(120)
+        painter.setPen(QPen(c.primary, 1))
+        painter.setBrush(fill)
+        painter.drawRoundedRect(pill, height / 2, height / 2)
+        painter.setPen(c.fg)
+        painter.drawText(pill, Qt.AlignmentFlag.AlignCenter, badge)
+        painter.restore()
 
 
 def heat_level(share: float) -> str:
@@ -935,7 +964,7 @@ class CallTreeModel(QAbstractItemModel):
         return ""
 
     def label(self, node: _Node) -> str:
-        names = [spark.short_name(m.key) + spark.recursion_note(m) for m in node.chain]
+        names = [spark.short_name(m.key) for m in node.chain]
         sep = " < " if self.up else " > "
         if len(names) > 3:
             names = [names[0], f"... {len(names) - 2} frames ...", names[-1]]
@@ -1009,8 +1038,18 @@ class CallTreeModel(QAbstractItemModel):
             return self.mod_slots.get(self.mod(last.key))
         if role == MUTED_ROLE and col in (0, 4):
             return self.mod(last.key) in spark.NOT_MODS and not self.starts_mod(node)
+        if role == FOLDED_ROLE and col == 0:
+            deep = max(m.recursion for m in node.chain)
+            return f"↻ recursion folded: {deep} deep" if deep else None
         if role == Qt.ItemDataRole.ToolTipRole and col == 0:
-            return ("\n< " if self.up else "\n> ").join(m.key for m in node.chain)
+            tip = ("\n< " if self.up else "\n> ").join(m.key for m in node.chain)
+            for m in node.chain:
+                if m.recursion:
+                    tip += (
+                        f"\n\n↻ {spark.short_name(m.key)} calls itself {m.recursion} calls deep. Those inner calls are "
+                        "folded into this row: what they call is listed under it, and their time is counted once."
+                    )
+            return tip
         if role == Qt.ItemDataRole.FontRole and col == 0 and self.starts_mod(node):
             font = QFont()
             font.setBold(True)
