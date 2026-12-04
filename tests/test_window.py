@@ -341,6 +341,29 @@ def test_spark_slow_ticks_tab(open_window, monkeypatch):
         sw.close()
 
 
+def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
+    from test_spark import gtnh_profile, measured_ticks
+
+    from sparknh_reader import spark
+
+    loaded = [(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks())), "abc")]
+    monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
+    sw = open_window()
+    try:
+        sw.source.setEditText("abc")
+        sw.load()
+        wait_for(lambda: sw.digest is not None)
+        model = sw.slow_ticks.model_
+        headers = [model.headerData(c, Qt.Orientation.Horizontal) for c in range(model.columnCount())]
+        assert headers[4:] == ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save"]
+        first = [sw.slow_ticks.proxy.index(0, c).data() for c in range(4, 8)]  # the slowest: the save
+        assert first == ["Personal World 180 300", "1200", "", "save"]
+        second = [sw.slow_ticks.proxy.index(1, c).data() for c in range(4, 8)]
+        assert second == ["Personal World 180 80, Nether 20", "15", "34 (Nether)", ""]
+    finally:
+        sw.close()
+
+
 def test_spark_lists_profiles_saved_since_it_was_opened(open_window, monkeypatch):
     from pathlib import Path
 

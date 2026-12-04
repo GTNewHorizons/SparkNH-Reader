@@ -69,6 +69,9 @@ SAVED_COLUMNS = ["Profile", "Kind", "Recorded", "Downloaded", ""]
 DELETE_COLUMN = 4  # the cross that deletes a saved file
 TP_HINT = "Double click a chunk: copy a /tp command to it"
 FORCED_COLUMN = "Kept loaded by"  # the mods whose chunk loading tickets force the chunk
+TICK_COLUMNS = ["ms", "At", "Minute", "GC ms"]
+# SparkNH data version 3: what each tick did, measured
+TICK_DETAIL_COLUMNS = ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save"]
 # {calls}, {callers}, {summary} and {copy} are the host's keys for them (keys.ACTIONS).
 HINTS = {
     "overview": "Click a minute in the chart to show only that minute in every tab   {copy}: copy the report for an"
@@ -802,7 +805,7 @@ class SparkWindow(QWidget):
             ["Minute", "At", "TPS", "Slow ticks", "1 s+", "Slowest ms", "In slow ticks", "GC"], self.ink
         )
         self.tick_minutes.doubleClicked.connect(lambda index: self._tick_minute(self.tick_minutes.data_at()))
-        self.slow_ticks = Table(["ms", "At", "Minute", "GC ms"], self.ink)
+        self.slow_ticks = Table(TICK_COLUMNS, self.ink)
         self.slow_ticks.doubleClicked.connect(lambda index: self._tick_minute(self.slow_ticks.data_at()))
         tables = QSplitter()
         tables.addWidget(Breakdown._section(_heading_small("Per minute: the listed slow ticks"), self.tick_minutes))
@@ -1701,18 +1704,29 @@ class SparkWindow(QWidget):
         self.tick_summary.setText(text)
         self.tick_chart.set_profile(p, self.windows)
         top = max((t.duration for t in st.listed), default=1) or 1
+        measured = any(t.measured for t in st.listed)
         by_minute: dict[int, list[spark.SlowTick]] = {}
         rows = []
         for t in st.listed:
             wid = spark.window_at(p, t.start)
             by_minute.setdefault(wid, []).append(t)
-            rows.append([
+            row = [
                 _item(f"{t.duration:.0f}", t.duration, t.duration / top, data=wid, heat=_level(t.duration, 500, 1000)),
                 _item(spark.span_text(t.start), t.start), _item(str(wid) if wid else "", wid),
                 _item(str(t.gc) if t.gc else "", t.gc),
-            ])  # fmt: skip
-        self.slow_ticks.fill(rows, 0, stretch=-1)
-        self.slow_ticks.spread()
+            ]  # fmt: skip
+            if measured:
+                where = ", ".join(f"{w} {ms:.0f}" for w, ms in t.worlds)
+                slowest = t.worlds[0][1] if t.worlds else 0.0
+                loads = f"{t.chunk_loads}" + (f" ({t.load_world})" if t.load_world else "") if t.chunk_loads else ""
+                row += [
+                    _item(where, slowest), _item(f"{t.outside_worlds:.0f}" if t.measured else "", t.outside_worlds),
+                    _item(loads, t.chunk_loads), _item("save" if t.save else "", int(t.save)),
+                ]  # fmt: skip
+            rows.append(row)
+        columns = TICK_COLUMNS + (TICK_DETAIL_COLUMNS if measured else [])
+        self.slow_ticks.fill(rows, 0, stretch=-1, columns=columns)
+        self.slow_ticks.spread(flex={4: 160} if measured else None)
         most = max((len(v) for v in by_minute.values()), default=1) or 1
         minutes = []
         for w in p.windows if st.listed else []:

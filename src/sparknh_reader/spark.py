@@ -306,6 +306,18 @@ class SlowTick:
     start: int  # ms since the profile started
     duration: float  # ms
     gc: int  # ms of GC pauses during the tick (collectors that stop the game; ZGC/Shenandoah cycles not counted)
+    # what the tick did, measured (data version 3, servers): its slowest worlds and their ms, the slowest first
+    worlds: tuple[tuple[str, float], ...] = ()
+    other_worlds: float = 0  # ms in the worlds not listed
+    chunk_loads: int = 0
+    load_world: str = ""  # the world that loaded the most of them
+    save: bool = False  # Minecraft's world save ran in it
+    measured: bool = False  # the fields above were sent
+
+    @property
+    def outside_worlds(self) -> float:
+        """ms outside the worlds' own ticks: network, players, mods' server tick handlers, the world save."""
+        return max(0.0, self.duration - sum(ms for _, ms in self.worlds) - self.other_worlds)
 
 
 @dataclass
@@ -534,7 +546,7 @@ SAVE_EVERY_MS = 45_000  # Minecraft saves every world every 900 ticks: 45 s at 2
 RHYTHM_SPIKE_MS = 100  # slow ticks this long are checked for a fixed interval between them
 ME_OUTPUT_FLUSH = "gregtech.common.tileentities.machines.outputme.base.MTEHatchOutputMEBase.flushCachedStack"
 TICKING_TILES_IN_A_CHUNK = 1000  # a findings threshold: pipe or cable networks packed into one chunk
-SPARKNH_DATA = 2  # the newest PlatformMetadata.sparknh_data_version this reader understands
+SPARKNH_DATA = 3  # the newest PlatformMetadata.sparknh_data_version this reader understands
 
 
 def spark_text(p: "Profile | Heap") -> str:
@@ -627,6 +639,19 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
         return None
     st = root.msg(1001)
     rows = zip((max(0, s) for s in st.ints(8)), st.floats(9), st.ints(10), strict=False)
+    listed = [SlowTick(*row) for row in rows]
+    if 13 in st.raw:  # data version 3: what each tick did
+        names = st.strs(12)
+
+        def name(i: int) -> str:
+            return names[i] if 0 <= i < len(names) else "?"
+
+        indexes, times = iter(st.ints(14)), iter(st.floats(15))
+        details = zip(st.ints(13), st.floats(16), st.ints(17), st.ints(18), st.ints(19), strict=False)
+        for t, (count, other, loads, load_world, save) in zip(listed, details, strict=False):
+            t.worlds = tuple((name(next(indexes, -1)), next(times, 0.0)) for _ in range(count))
+            t.other_worlds, t.chunk_loads, t.save, t.measured = other, loads, bool(save), True
+            t.load_world = name(load_world) if load_world >= 0 else ""
     return SlowTicks(
         threshold=st.double(1) or 50,
         ticks=st.int(2),
@@ -634,7 +659,7 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
         slow_time=st.double(4),
         slow_gc=st.double(5),
         buckets=list(zip(st.doubles(6), st.ints(7), strict=False)),
-        listed=[SlowTick(*row) for row in rows],
+        listed=listed,
         since=max(0, st.int(11)),
     )
 
@@ -2257,6 +2282,14 @@ def length_buckets(st: SlowTicks) -> list[str]:
     ]  # fmt: skip
 
 
+def measured_saves(st: SlowTicks) -> list[SlowTick]:
+    """Long ticks the world save ran in, when the ticks were measured (data version 3): 2 or more, at least half of
+    the long ones. Empty otherwise."""
+    long = [t for t in st.listed if t.duration >= max(SAVE_SPIKE_MS, st.threshold)]
+    saves = [t for t in long if t.save]
+    return saves if len(saves) >= 2 and len(saves) * 2 >= len(long) else []
+
+
 def save_rhythm(st: SlowTicks) -> list[int]:
     """The starts (ms) of long slow ticks that come one world save apart: 4 or more, at least half of the long ones.
     Empty when they don't keep that rhythm. Ticks within 5 s of each other count as one spike."""
@@ -2316,6 +2349,38 @@ def tick_rhythm(st: SlowTicks) -> Rhythm | None:
     return Rhythm(every, len(beats), len(gaps), lengths[len(lengths) // 2])
 
 
+def tick_details_text(t: SlowTick) -> str:
+    """ "Personal World 180 640 ms, Nether 90 ms, 3 more 12 ms; outside the worlds 78 ms (world save); 34 chunk
+    loads (Seth)": where a measured slow tick's time went. Empty for a tick that wasn't measured."""
+    if not t.measured:
+        return ""
+    worlds = [f"{w} {ms_text(ms)}" for w, ms in t.worlds]
+    if t.other_worlds >= 1:
+        worlds.append(f"the other worlds {ms_text(t.other_worlds)}")
+    parts = [", ".join(worlds)] if worlds else []
+    parts.append(f"outside the worlds {ms_text(t.outside_worlds)}" + (" (world save)" if t.save else ""))
+    if t.chunk_loads:
+        parts.append(f"{t.chunk_loads} chunk load(s)" + (f" ({t.load_world})" if t.load_world else ""))
+    return "; ".join(parts)
+
+
+OUTSIDE_WORLDS = "outside the worlds"
+
+
+def slow_tick_shares(st: SlowTicks) -> list[tuple[str, float]]:
+    """Where the measured listed ticks' time went: (world, or "outside the worlds", ms), the most first."""
+    out: dict[str, float] = defaultdict(float)
+    for t in st.listed:
+        if not t.measured:
+            continue
+        for w, ms in t.worlds:
+            out[w] += ms
+        if t.other_worlds:
+            out["the other worlds"] += t.other_worlds
+        out[OUTSIDE_WORLDS] += t.outside_worlds
+    return sorted(out.items(), key=lambda kv: -kv[1])
+
+
 def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
     """SparkNH's slow ticks: the slowest ticks of the profile, with the GC pauses in each."""
     st = p.slow_ticks
@@ -2335,11 +2400,26 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
         lines.append(f"GC paused the game for {ms_text(st.slow_gc)} of that ({_pct(st.slow_gc, st.slow_time).strip()})")
     if sizes := length_buckets(st):
         lines.append("By length: " + ", ".join(sizes))
+    if shares := slow_tick_shares(st):
+        whole = sum(ms for _, ms in shares)
+        top = ", ".join(f"{w} {_pct(ms, whole).strip()}" for w, ms in shares[:5])
+        saves = sum(t.save for t in st.listed)
+        loads = sum(t.chunk_loads for t in st.listed)
+        extra = f"; the world save ran in {saves} of them" if saves else ""
+        extra += f"; {loads} chunk loads in them" if loads else ""
+        lines.append(f"Where the listed ticks' time went (measured): {top}{extra}")
+        if any(w == OUTSIDE_WORLDS for w, _ in shares[:1]):
+            lines.append(
+                "(outside the worlds: network, players, mods' server tick handlers and the world save; the call"
+                " tree says which)"
+            )
     shown = sorted(st.listed, key=lambda t: -t.duration)[:slowest]
     lines.append(f"The slowest {len(shown)} (the minute works with --window):")
     for t in shown:
         gc = f"  GC {t.gc} ms" if t.gc else ""
         lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}")
+        if details := tick_details_text(t):
+            lines.append(f"             {details}")
     return lines
 
 
@@ -2784,7 +2864,9 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
             f"{spikes} tick(s) of {ms_text(TICK_SPIKE_MS)} or more, the longest {worst.duration:.0f} ms"
             f" {slow_tick_when(p, worst)}{gc}"
         )
-    if st and not p.client and (saves := save_rhythm(st)):
+    measured = bool(st and any(t.measured for t in st.listed))
+    saves = [t.start for t in measured_saves(st)] if measured else save_rhythm(st) if st and not p.client else []
+    if saves:
         every = (saves[-1] - saves[0]) / (len(saves) - 1)
         churn = p.chunk_loads.chunks if p.chunk_loads else []
         unloads = any(
@@ -2796,10 +2878,13 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
             if unloads
             else " Writing the changed chunks takes that long: a slow disk, many changed chunks, or a mod's save code"
         )
-        warn.append(
-            f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from {span_text(saves[0])}):"
-            f" Minecraft's world save, every 900 ticks.{why}"
+        when = (
+            f"{len(saves)} of the long ticks ran Minecraft's world save (measured; it runs every 900 ticks)."
+            if measured
+            else f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from"
+            f" {span_text(saves[0])}): Minecraft's world save, every 900 ticks."
         )
+        warn.append(when + why)
     if st and not p.client and (r := tick_rhythm(st)):
         ticks = round(r.every / 50)
         cause = (

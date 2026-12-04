@@ -776,6 +776,8 @@ class SlowTickChart(QWidget):
             wid = spark.window_at(self.profile, found.start)
             tip = f"{found.duration:.0f} ms at {spark.span_text(found.start)}"
             tip += f", GC {found.gc} ms of it" if found.gc else ", no GC pause"
+            if details := spark.tick_details_text(found):
+                tip += "\n" + details
         else:
             wid = found
             mine = [t for t in self.ticks if spark.window_at(self.profile, t.start) == wid]

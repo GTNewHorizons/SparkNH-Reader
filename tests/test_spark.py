@@ -948,6 +948,57 @@ def test_fixed_interval_rhythm():
     assert "GregTech's ME output buses and hatches (MTEHatchOutputMEBase.flushCachedStack, 16.7% of the server" in gt
 
 
+def measured_ticks() -> bytes:
+    """slow_tick_stats with what each tick did (data version 3): the first in two worlds, the second a world save."""
+    out = blob(12, "Personal World 180") + blob(12, "Nether")
+    out += ints(13, [2, 1]) + ints(14, [0, 1, 0]) + floats(15, [80, 20, 300])
+    out += floats(16, [5, 0]) + ints(17, [34, 0]) + ints(18, [1, -1]) + ints(19, [0, 1])
+    return slow_tick_stats() + out
+
+
+def test_measured_slow_ticks():
+    p = spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks()))
+    first, second = p.slow_ticks.listed
+    assert first.worlds == (("Personal World 180", 80), ("Nether", 20)) and first.other_worlds == 5
+    assert (first.chunk_loads, first.load_world, first.save, first.measured) == (34, "Nether", False, True)
+    assert first.outside_worlds == 15
+    assert second.worlds == (("Personal World 180", 300),) and second.save and second.load_world == ""
+    assert spark.tick_details_text(first) == (
+        "Personal World 180 80 ms, Nether 20 ms, the other worlds 5 ms; outside the worlds 15 ms; 34 chunk load(s)"
+        " (Nether)"
+    )
+    assert spark.tick_details_text(second) == "Personal World 180 300 ms; outside the worlds 1.2 s (world save)"
+    assert spark.tick_details_text(spark.SlowTick(0, 120, 0)) == ""
+
+    text = spark.summary(p, "abc")
+    assert (
+        "Where the listed ticks' time went (measured): outside the worlds 75.0%, Personal World 180 23.5%, Nether 1.2%,"
+        " the other worlds 0.3%; the world save ran in 1 of them; 34 chunk loads in them"
+    ) in text
+    assert "(outside the worlds: network, players, mods' server tick handlers and the world save" in text
+    assert "    1500 ms  at 1m10s (minute 2)  GC 900 ms\n             Personal World 180 300 ms;" in text
+    older = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats())), "a")
+    assert "Where the listed ticks' time went" not in older and "outside the worlds" not in older
+
+
+def test_measured_world_saves():
+    def stats(ticks: list[spark.SlowTick]) -> spark.SlowTicks:
+        return spark.SlowTicks(listed=ticks)
+
+    save = spark.SlowTick(0, 400, 0, save=True, measured=True)
+    other = spark.SlowTick(0, 400, 0, measured=True)
+    assert len(spark.measured_saves(stats([save, save, other]))) == 2
+    assert spark.measured_saves(stats([save, other, other, other])) == []  # not what makes the long ticks
+    assert spark.measured_saves(stats([save])) == []
+    # saves not 45 s apart (a lagging server) still show, since they are measured
+    starts, ms = [1_000, 70_000, 200_000], [400, 380, 500]
+    listed = ints(8, starts) + floats(9, ms) + ints(10, [0] * 3)
+    listed += blob(12, "Overworld") + ints(13, [1] * 3) + ints(14, [0] * 3) + floats(15, [50] * 3)
+    listed += floats(16, [0] * 3) + ints(17, [0] * 3) + ints(18, [-1] * 3) + ints(19, [1] * 3)
+    text = spark.summary(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=dbl(1, 50) + listed)), "a")
+    assert "3 of the long ticks ran Minecraft's world save (measured; it runs every 900 ticks)." in text
+
+
 def test_slow_ticks():
     p = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats()))
     st = p.slow_ticks
