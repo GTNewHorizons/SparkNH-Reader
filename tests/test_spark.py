@@ -1024,6 +1024,35 @@ def test_slow_tick_trees():
     assert "Call trees" not in older and '--thread "slow' not in older
 
 
+def test_slow_tick_trees_cut_and_capped():
+    out = blob(20, "x.Main.run") + blob(20, "(smaller calls)") + blob(20, "x.Loop.tick")
+    # a 30 s tick whose samples cover its first 10 s, at 500 s: after both minutes
+    capped = num(1, 500_000) + flt(2, 30_000) + num(3, 100) + flt(7, 10_000)
+    capped += ints(4, [0, 2, 1]) + ints(5, [1, 1, 1]) + ints(6, [100, 100, 60])
+    p = spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks() + out + blob(21, capped)))
+    tick = p.tick_threads[1]
+    assert tick.name == "slow tick 1 (30.0 s at 8m20s, first 10.0 s sampled)"
+    assert tick.times == [0, 10_000]  # the nearest minute; ms over what the samples cover
+    assert [(f.key, f.times[1]) for f in tick.frames] == [
+        ("x.Main.run", 10_000),
+        ("x.Loop.tick", 10_000),
+        ("(smaller calls)", 6_000),
+    ]
+    view = spark.View(p, tick)
+    assert view.own_by_method().get("x.Loop.tick", 0) == 4_000  # the cut calls aren't its own time
+    assert "(smaller calls)" not in [k for k, _, _ in spark.busier_in_slow_ticks(p)]
+    assert view.own_by_package() == {"x (package)": 10_000}  # the cut calls count for their caller's mod
+    tree = spark.focus_report(p, "a", "Loop", False, thread="slow tick 1")
+    assert "\n 60.0%     6.0s    (smaller calls)  (own 60.0%)" in tree
+
+
+def test_slow_tick_without_details():
+    listed = ints(8, [1_000]) + floats(9, [400]) + ints(10, [0])
+    listed += ints(13, [0]) + floats(16, [0]) + ints(17, [0]) + ints(18, [-1]) + ints(19, [0])
+    p = spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=dbl(1, 50) + listed))
+    assert not p.slow_ticks.listed[0].measured  # sent empty: its measuring failed
+
+
 def test_measured_world_saves():
     def stats(ticks: list[spark.SlowTick]) -> spark.SlowTicks:
         return spark.SlowTicks(listed=ticks)

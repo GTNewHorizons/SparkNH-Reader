@@ -61,6 +61,8 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
    merges them, `--thread "slow tick 1"` is the slowest (the list marks each tick that has one); `summary`, `tree`
    and `callers` all work on them. The profile's own trees are per minute and drown one long tick in normal ones;
    these show what that tick ran. "Busier in them" lists what takes a far bigger share there than in normal ticks.
+   `(smaller calls)` holds a call's callees under 1% of the tick, so a loop over many machines shows there, not as
+   the loop's own time. A tick too long to keep all its samples says "first N s sampled": its tree covers only that.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.
 
 A **health report** (`/spark health upload`) has the statistics and the last hour but no threads: only `summary`

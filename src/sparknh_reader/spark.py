@@ -656,7 +656,7 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
         details = zip(st.ints(13), st.floats(16), st.ints(17), st.ints(18), st.ints(19), strict=False)
         for t, (count, other, loads, load_world, save) in zip(listed, details, strict=False):
             t.worlds = tuple((name(next(indexes, -1)), next(times, 0.0)) for _ in range(count))
-            t.other_worlds, t.chunk_loads, t.save, t.measured = other, loads, bool(save), True
+            t.other_worlds, t.chunk_loads, t.save, t.measured = other, loads, bool(save), count > 0
             t.load_world = name(load_world) if load_world >= 0 else ""
     return SlowTicks(
         threshold=st.double(1) or 50,
@@ -671,12 +671,14 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
 
 
 SLOW_TICKS_THREAD = "slow ticks"  # the slowest ticks' call trees merged (data version 3)
+SMALLER_CALLS = "(smaller calls)"  # in a tick's tree: the callees under 1% of the tick, together
 
 
 def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
     """The call trees SparkNH sends for the slowest ticks (data version 3), as threads of their own: "slow ticks"
     merges them, then "slow tick 1 (1500 ms at 1m10s)", the slowest, and so on. A call's time is its share of the
-    tick's samples times the tick's measured length, in the minute the tick fell in."""
+    tick's samples times the time they cover (the tick's measured length, or its first part for a tick too long to
+    keep all its samples), in the minute the tick fell in."""
     if 1001 not in root.raw:
         return []
     st = root.msg(1001)
@@ -684,22 +686,35 @@ def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
     classes: dict[str, str] = {}
 
     def frame(i: int, times: list[float]) -> Frame:
-        cls, _, method = (names[i] if 0 <= i < len(names) else "?.?").rpartition(".")
+        name = names[i] if 0 <= i < len(names) else "?.?"
+        if name == SMALLER_CALLS:
+            f = Frame("", name, 0, times, [])
+            f.key = name
+            return f
+        cls, _, method = name.rpartition(".")
         if (shown := classes.get(cls)) is None:
             shown = classes[cls] = hidden_class(cls)
         return Frame(shown, method, 0, times, [])
 
     trees = [(t, t.float(2)) for t in st.msgs(21) if 4 in t.raw]
+    starts = [w.start for w in p.windows]
     merged = Thread(SLOW_TICKS_THREAD, [], [], [0.0] * columns)
     merged_at: dict[tuple[int, str], int] = {}  # (merged parent or -1, Class.method) -> merged frame
     out = [merged]
     for n, (tree, duration) in enumerate(sorted(trees, key=lambda td: -td[1]), 1):
         start = tree.int(1)
-        column = max(0, min(columns - 1, window_at(p, start) - 1))  # window ids are 1, 2, 3...
-        per = duration / max(1, tree.int(3))
-        thread = Thread(f"slow tick {n} ({ms_text(duration)} at {span_text(start)})", [], [], [0.0] * columns, start)
-        thread.times[column] = duration
-        merged.times[column] += duration
+        if wid := window_at(p, start):
+            column = wid - 1  # window ids are 1, 2, 3...
+        else:  # outside every window: the nearest
+            column = min(range(len(starts)), key=lambda c: abs(starts[c] - p.start - start), default=0)
+        covered = tree.float(7)
+        covered = covered if 0 < covered < duration else duration
+        part = f", first {ms_text(covered)} sampled" if covered < duration else ""
+        per = covered / max(1, tree.int(3))
+        thread = Thread(f"slow tick {n} ({ms_text(duration)} at {span_text(start)}{part})", [], [], [0.0] * columns)
+        thread.tick = start
+        thread.times[column] = covered
+        merged.times[column] += covered
         mine: list[int] = []  # each frame's merged frame
         for k, (i, offset, count) in enumerate(zip(tree.ints(4), tree.ints(5), tree.ints(6), strict=False)):
             times = [0.0] * columns
@@ -712,6 +727,7 @@ def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
             if (m := merged_at.get((up, f.key))) is None:
                 m = merged_at[up, f.key] = len(merged.frames)
                 merged.frames.append(Frame(f.cls, f.method, 0, [0.0] * columns, []))
+                merged.frames[m].key = f.key
                 (merged.frames[up].children if up >= 0 else merged.roots).append(m)
             merged.frames[m].times[column] += count * per
             mine.append(m)
@@ -1459,7 +1475,7 @@ class View:
                 if (package := packages.get(cls)) is None:
                     package = packages[cls] = package_of(cls, sources)
                 label = frames[i].source or package
-                if label in _CHARGED:
+                if label in _CHARGED or frames[i].key == SMALLER_CALLS:  # a tick tree's cut calls: the caller's
                     out[i] = mod_above or game_above or label
                 else:
                     out[i] = label
@@ -2509,6 +2525,8 @@ def tree_lines(view: View, top: Merged, min_pct: float, max_lines: int, up: bool
 
     def name(key: str, before: str) -> str:
         """Class.method, with [Mod] in front where a mod's code starts."""
+        if key == SMALLER_CALLS:
+            return key
         owner = mod(key)
         tag = f"[{owner.replace(' (package)', '?')}] " if owner not in NOT_MODS and owner != before else ""
         return tag + short_name(key)
@@ -2634,7 +2652,9 @@ def busier_in_slow_ticks(p: Profile, top: int = 5) -> list[tuple[str, float, flo
     slow, everyday = View.of(p, SLOW_TICKS_THREAD).own_by_method(), View.of(p).own_by_method()
     slow_all = sum(slow.values()) or 1.0
     work = sum(ms for label, ms in everyday.items() if label not in IDLE_LABELS) or 1.0
-    rows = [(label, ms / slow_all, everyday.get(label, 0.0) / work) for label, ms in slow.items()]
+    rows = [
+        (label, ms / slow_all, everyday.get(label, 0.0) / work) for label, ms in slow.items() if label != SMALLER_CALLS
+    ]
     rows = [r for r in rows if r[1] >= 0.02 and r[1] > 2 * r[2]]
     return sorted(rows, key=lambda r: r[2] - r[1])[:top]
 
@@ -2982,8 +3002,10 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
             " (chunk loaders at server start) all fire in the same tick"
         )
         flush = view.total_by_method().get(ME_OUTPUT_FLUSH, 0.0) if view else 0.0
-        if flush >= 0.01 * view.whole and ticks >= 38:
-            of = "of the slow ticks" if p.ticked else f"of the {view.thread.name.lower()}'s time"
+        if view and flush >= 0.01 * view.whole and ticks >= 38:
+            of = f"of the {view.thread.name.lower()}'s time"
+            if p.ticked or view.thread in p.tick_threads:
+                of = "of the slow ticks" if view.thread.tick < 0 else "of that tick"
             cause = (
                 " GregTech's ME output buses and hatches (MTEHatchOutputMEBase.flushCachedStack,"
                 f" {_pct(flush, view.whole).strip()} {of}) push their contents into AE2 every"
