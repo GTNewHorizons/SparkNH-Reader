@@ -113,6 +113,10 @@ class _Msg:
         values = self.raw.get(n)
         return struct.unpack("<d", values[-1][1])[0] if values else 0.0
 
+    def float(self, n: int) -> float:
+        values = self.raw.get(n)
+        return struct.unpack("<f", values[-1][1])[0] if values else 0.0
+
     def str(self, n: int) -> str:
         values = self.raw.get(n)
         return bytes(values[-1][1]).decode("utf-8", "replace") if values else ""
@@ -183,6 +187,7 @@ class Thread:
     frames: list[Frame]
     roots: list[int]
     times: list[float]
+    tick: int = -1  # a slow tick's call tree (see _tick_threads): when the tick started, ms since the profile started
 
 
 @dataclass
@@ -384,6 +389,7 @@ class Profile:
     chunks: list[ChunkEntities] = field(default_factory=list)
     chunk_loads: ChunkLoads | None = None  # None: not recorded (not a SparkNH 2 server profile)
     slow_ticks: SlowTicks | None = None  # None: not recorded (not a SparkNH 2 profile)
+    tick_threads: list[Thread] = field(default_factory=list)  # the slowest ticks' call trees, see _tick_threads
     tiles: TileEntities | None = None  # None: not recorded (upstream spark, SparkNH before data version 2, a client)
     forced: ForcedChunks | None = None  # None: not recorded (not a SparkNH 2 server report)
     cpu_model: str = ""
@@ -664,6 +670,55 @@ def _slow_ticks(root: "_Msg") -> SlowTicks | None:
     )
 
 
+SLOW_TICKS_THREAD = "slow ticks"  # the slowest ticks' call trees merged (data version 3)
+
+
+def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
+    """The call trees SparkNH sends for the slowest ticks (data version 3), as threads of their own: "slow ticks"
+    merges them, then "slow tick 1 (1500 ms at 1m10s)", the slowest, and so on. A call's time is its share of the
+    tick's samples times the tick's measured length, in the minute the tick fell in."""
+    if 1001 not in root.raw:
+        return []
+    st = root.msg(1001)
+    names, columns = st.strs(20), len(p.windows) or 1
+    classes: dict[str, str] = {}
+
+    def frame(i: int, times: list[float]) -> Frame:
+        cls, _, method = (names[i] if 0 <= i < len(names) else "?.?").rpartition(".")
+        if (shown := classes.get(cls)) is None:
+            shown = classes[cls] = hidden_class(cls)
+        return Frame(shown, method, 0, times, [])
+
+    trees = [(t, t.float(2)) for t in st.msgs(21) if 4 in t.raw]
+    merged = Thread(SLOW_TICKS_THREAD, [], [], [0.0] * columns)
+    merged_at: dict[tuple[int, str], int] = {}  # (merged parent or -1, Class.method) -> merged frame
+    out = [merged]
+    for n, (tree, duration) in enumerate(sorted(trees, key=lambda td: -td[1]), 1):
+        start = tree.int(1)
+        column = max(0, min(columns - 1, window_at(p, start) - 1))  # window ids are 1, 2, 3...
+        per = duration / max(1, tree.int(3))
+        thread = Thread(f"slow tick {n} ({ms_text(duration)} at {span_text(start)})", [], [], [0.0] * columns, start)
+        thread.times[column] = duration
+        merged.times[column] += duration
+        mine: list[int] = []  # each frame's merged frame
+        for k, (i, offset, count) in enumerate(zip(tree.ints(4), tree.ints(5), tree.ints(6), strict=False)):
+            times = [0.0] * columns
+            times[column] = count * per
+            f = frame(i, times)
+            thread.frames.append(f)
+            parent = k - offset if 0 < offset <= k else -1
+            (thread.frames[parent].children if parent >= 0 else thread.roots).append(k)
+            up = mine[parent] if parent >= 0 else -1
+            if (m := merged_at.get((up, f.key))) is None:
+                m = merged_at[up, f.key] = len(merged.frames)
+                merged.frames.append(Frame(f.cls, f.method, 0, [0.0] * columns, []))
+                (merged.frames[up].children if up >= 0 else merged.roots).append(m)
+            merged.frames[m].times[column] += count * per
+            mine.append(m)
+        out.append(thread)
+    return out if len(out) > 1 else []
+
+
 def _version(platform: "_Msg") -> str:
     """spark's version; older builds only send the number of their data format."""
     version = platform.str(9)
@@ -758,6 +813,7 @@ def parse(data: bytes) -> Profile:
     p.windows = [_window(i, stats_by_id.get(wid) or _Msg(b"")) for i, wid in enumerate(root.ints(6), 1)]
     p.chunk_loads = _chunk_loads(root)
     p.slow_ticks = _slow_ticks(root)
+    p.tick_threads = _tick_threads(p, root)
     return p
 
 
@@ -1173,7 +1229,7 @@ def _mcp_methods(url: str) -> dict[str, str]:
 def readable(p: Profile) -> Profile:
     """Rename func_ methods to their MCP names, when the mappings can be had. A mixin's suffix stays:
     func_78471_a$surround (Angelica wraps the method) becomes renderWorld$surround. Chunk load causes too."""
-    frames = [f for t in p.threads for f in t.frames if f.method.startswith("func_")]
+    frames = [f for t in p.threads + p.tick_threads for f in t.frames if f.method.startswith("func_")]
     churn = p.chunk_loads.chunks if p.chunk_loads else []
     if not frames and not any("func_" in cause for c in churn for cause, _ in c.causes + c.unload_causes):
         return p
@@ -2414,12 +2470,24 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
                 " tree says which)"
             )
     shown = sorted(st.listed, key=lambda t: -t.duration)[:slowest]
+    trees = {t.tick: t.name.partition(" (")[0] for t in p.tick_threads[1:]}
     lines.append(f"The slowest {len(shown)} (the minute works with --window):")
     for t in shown:
         gc = f"  GC {t.gc} ms" if t.gc else ""
-        lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}")
+        tree = trees.get(t.start, "")
+        tree = f'  --thread "{tree}"' if tree else ""
+        lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}{tree}")
         if details := tick_details_text(t):
             lines.append(f"             {details}")
+    if p.tick_threads:
+        lines.append(
+            f"Call trees of the {len(p.tick_threads) - 1} slowest ticks of 100 ms or more:"
+            f' --thread "{SLOW_TICKS_THREAD}" merges them (calls under 1% of a tick left out),'
+            ' --thread "slow tick 1" is the slowest'
+        )
+        if busier := busier_in_slow_ticks(p):
+            listed = ", ".join(f"{short_name(k)} {100 * a:.0f}% (vs {100 * b:.1f}%)" for k, a, b in busier)
+            lines.append(f"Busier in them than in the profile's ticks: {listed}")
     return lines
 
 
@@ -2543,10 +2611,32 @@ def pick_thread(p: Profile, name: str | None) -> Thread:
     if not name:
         server = next((t for t in threads if t.name.lower() in ("server thread", "client thread")), None)
         return server or threads[0]
-    found = [t for t in threads if name.lower() in t.name.lower()]
+    wanted = name.lower().strip()
+    found = [t for t in threads if wanted in t.name.lower()]
+    if not found:  # the slowest ticks' trees: "slow tick 1" is that one, not slow tick 10
+        ticks = p.tick_threads
+        found = [t for t in ticks if t.name.lower() == wanted or t.name.lower().startswith(wanted + " (")]
+        found = found or [t for t in ticks if wanted in t.name.lower()]
     if not found:
-        raise ProfileError(f"no thread matching {name!r}; threads: {', '.join(t.name for t in threads)}")
+        known = [t.name for t in threads]
+        if p.tick_threads:
+            known.append(f"{SLOW_TICKS_THREAD}, slow tick 1 to {len(p.tick_threads) - 1}")
+        raise ProfileError(f"no thread matching {name!r}; threads: {', '.join(known)}")
     return found[0]
+
+
+def busier_in_slow_ticks(p: Profile, top: int = 5) -> list[tuple[str, float, float]]:
+    """What the slowest ticks' trees spend more of their time in than the main thread does over the profile:
+    (own_label, share in the slow ticks, share of the main thread's work), the biggest difference first. Waiting
+    for the next tick is left out of the main thread's work, as the trees only cover the ticks."""
+    if not p.tick_threads or not p.threads:
+        return []
+    slow, everyday = View.of(p, SLOW_TICKS_THREAD).own_by_method(), View.of(p).own_by_method()
+    slow_all = sum(slow.values()) or 1.0
+    work = sum(ms for label, ms in everyday.items() if label not in IDLE_LABELS) or 1.0
+    rows = [(label, ms / slow_all, everyday.get(label, 0.0) / work) for label, ms in slow.items()]
+    rows = [r for r in rows if r[1] >= 0.02 and r[1] > 2 * r[2]]
+    return sorted(rows, key=lambda r: r[2] - r[1])[:top]
 
 
 @dataclass

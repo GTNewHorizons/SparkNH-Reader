@@ -342,11 +342,11 @@ def test_spark_slow_ticks_tab(open_window, monkeypatch):
 
 
 def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
-    from test_spark import gtnh_profile, measured_ticks
+    from test_spark import gtnh_profile, measured_ticks, tick_trees
 
     from sparknh_reader import spark
 
-    loaded = [(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks())), "abc")]
+    loaded = [(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks() + tick_trees())), "abc")]
     monkeypatch.setattr(spark, "load", lambda source, refresh=False: loaded.pop(0))
     sw = open_window()
     try:
@@ -360,6 +360,10 @@ def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
         assert first == ["Personal World 180 300", "1200", "", "save"]
         second = [sw.slow_ticks.proxy.index(1, c).data() for c in range(4, 8)]
         assert second == ["Personal World 180 80, Nether 20", "15", "34 (Nether)", ""]
+        names = [sw.threads.itemData(i) for i in range(sw.threads.count())]
+        assert names[0] == "Server thread" and names[2:4] == ["slow ticks", names[3]]  # after a separator
+        sw.threads.setCurrentIndex(3)
+        wait_for(lambda: "thread slow tick 1 (" in sw.text or "slow tick 1 (" in sw.text)
     finally:
         sw.close()
 

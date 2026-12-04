@@ -57,6 +57,10 @@ uv run --no-project "<this skill's folder>/spark.py" --set-checkout "<path to th
    Long ticks at another fixed interval (a finding gives it in ticks) come from a timer, often per machine: machines
    whose chunks loaded together (chunk loaders at server start) fire in the same tick. Every 41 ticks with
    `MTEHatchOutputMEBase.flushCachedStack` in the profile is GregTech's ME output buses and hatches.
+   Newest SparkNH also sends a call tree of each of the 20 slowest ticks of 100 ms or more: `--thread "slow ticks"`
+   merges them, `--thread "slow tick 1"` is the slowest (the list marks each tick that has one); `summary`, `tree`
+   and `callers` all work on them. The profile's own trees are per minute and drown one long tick in normal ones;
+   these show what that tick ran. "Busier in them" lists what takes a far bigger share there than in normal ticks.
 8. A **lock profile** (Mode: lock waits) measures time spent waiting for locks, not CPU time.
 
 A **health report** (`/spark health upload`) has the statistics and the last hour but no threads: only `summary`

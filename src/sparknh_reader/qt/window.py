@@ -1143,6 +1143,10 @@ class SparkWindow(QWidget):
             for t in [first] + [t for t in spark.busiest_threads(self.profile) if t is not first]:
                 share = f"  ({100 * weights[t.name] / whole:.0f}%)" if len(self.profile.threads) > 1 else ""
                 self.threads.addItem(t.name + share, t.name)
+            if self.profile.tick_threads:  # the slowest ticks' call trees
+                self.threads.insertSeparator(self.threads.count())
+                for t in self.profile.tick_threads:
+                    self.threads.addItem(t.name, t.name)
         self.threads.blockSignals(False)
 
     # --- the thread and minutes every tab shows

@@ -20,10 +20,11 @@ from test_spark import (
     gtnh_profile,
     health_bytes,
     heap_bytes,
+    measured_ticks,
     metrics_bytes,
     profile_bytes,
-    slow_tick_stats,
     str_map,
+    tick_trees,
     tile_stats,
 )
 
@@ -37,6 +38,7 @@ SCALARS |= {"fixed32", "fixed64", "sfixed32", "sfixed64"}
 GETTERS = {  # _Msg getter -> (repeated field, kind of field)
     "int": (False, "int"),
     "double": (False, "double"),
+    "float": (False, "float"),
     "str": (False, "string"),
     "msg": (False, "message"),
     "msgs": (True, "message"),
@@ -212,7 +214,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
                     sparknh_data=2,
                     tiles=tile_stats(),
                     chunk_loads=chunk_load_stats(),
-                    slow_ticks=slow_tick_stats(),
+                    slow_ticks=measured_ticks() + tick_trees(),
                     forced=forced_stats(),
                 ),
             ),
@@ -232,6 +234,7 @@ def test_every_field_the_reader_uses_fits_both_schemas(monkeypatch):
         "TileEntityStatistics.Chunk",
         "ChunkLoadStatistics.Chunk",
         "SlowTickStatistics",
+        "SlowTickTree",
         "ForcedChunkStatistics.Entry",
         "WorldObjects.ClassCount",
     ):

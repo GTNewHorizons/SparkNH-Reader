@@ -27,6 +27,10 @@ def dbl(field: int, value: float) -> bytes:
     return varint(field << 3 | 1) + struct.pack("<d", value)
 
 
+def flt(field: int, value: float) -> bytes:
+    return varint(field << 3 | 5) + struct.pack("<f", value)
+
+
 def blob(field: int, data: bytes | str) -> bytes:
     data = data.encode() if isinstance(data, str) else data
     return varint(field << 3 | 2) + varint(len(data)) + data
@@ -979,6 +983,45 @@ def test_measured_slow_ticks():
     assert "    1500 ms  at 1m10s (minute 2)  GC 900 ms\n             Personal World 180 300 ms;" in text
     older = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats())), "a")
     assert "Where the listed ticks' time went" not in older and "outside the worlds" not in older
+
+
+def tick_trees() -> bytes:
+    """The call trees SparkNH 3 sends for slow_tick_stats' two ticks: the 1500 ms one in a hatch and a lock."""
+    out = blob(20, "x.Main.run") + blob(20, "gregtech.Hatch.flush") + blob(20, "a.Lock.take")
+    slowest = num(1, 70_500) + flt(2, 1500) + num(3, 300) + ints(4, [0, 1, 2]) + ints(5, [1, 1, 2])
+    other = num(1, 10_000) + flt(2, 120) + num(3, 30) + ints(4, [0, 2]) + ints(5, [1, 1]) + ints(6, [30, 30])
+    return out + blob(21, other) + blob(21, slowest + ints(6, [300, 200, 50]))
+
+
+def test_slow_tick_trees():
+    p = spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks() + tick_trees()))
+    merged, first, second = p.tick_threads
+    assert merged.name == "slow ticks" and first.name.startswith("slow tick 1 (") and first.tick == 70_500
+    assert second.name.startswith("slow tick 2 (") and second.tick == 10_000
+    assert [(f.key, f.times) for f in first.frames] == [
+        ("x.Main.run", [0, 1500]),
+        ("gregtech.Hatch.flush", [0, 1000]),
+        ("a.Lock.take", [0, 250]),
+    ]  # the minute it fell in; ms from the tick's share of samples
+    assert first.roots == [0] and first.frames[0].children == [1, 2] and first.times == [0, 1500]
+    assert [(f.key, f.times) for f in merged.frames] == [
+        ("x.Main.run", [120, 1500]),
+        ("gregtech.Hatch.flush", [0, 1000]),
+        ("a.Lock.take", [120, 250]),
+    ]
+    assert spark.pick_thread(p, "slow tick 1") is first and spark.pick_thread(p, "Slow ticks") is merged
+    assert spark.pick_thread(p, "slow tick 2") is second and spark.pick_thread(p, None).name == "Server thread"
+    with pytest.raises(spark.ProfileError, match="slow ticks, slow tick 1 to 2"):
+        spark.pick_thread(p, "nope")
+    tree = spark.focus_report(p, "a", "Hatch", False, thread="slow tick 1")
+    assert "thread slow tick 1 (" in tree and "Hatch.flush" in tree
+
+    text = spark.summary(p, "a")
+    assert '    1500 ms  at 1m10s (minute 2)  GC 900 ms  --thread "slow tick 1"' in text
+    assert 'Call trees of the 2 slowest ticks of 100 ms or more: --thread "slow ticks" merges them' in text
+    assert "Busier in them than in the profile's ticks: Hatch.flush 62% (vs 0.0%), Main.run 15% (vs 0.0%)" in text
+    older = spark.summary(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=measured_ticks())), "a")
+    assert "Call trees" not in older and '--thread "slow' not in older
 
 
 def test_measured_world_saves():
