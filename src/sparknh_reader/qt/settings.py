@@ -15,7 +15,6 @@ import json
 import tomllib
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from importlib import metadata
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QUrl
@@ -38,7 +37,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import keys as spark_keys
-from .. import shortcut, skill_install
+from .. import shortcut, skill_install, update
 from . import theme as themes
 
 # The keys the desktop window uses; the rest are for a terminal UI.
@@ -107,10 +106,8 @@ def save_settings(path: Path, settings: Settings) -> None:
 
 
 def version() -> str:
-    try:
-        return metadata.version("sparknh-reader")
-    except metadata.PackageNotFoundError:
-        return "(not installed)"
+    # A checkout's installed metadata keeps the version of its last sync
+    return "(running from source)" if update.from_source() else update.current_version()
 
 
 def open_folder(path: Path) -> None:
