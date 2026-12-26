@@ -123,8 +123,9 @@ Rules of thumb for GTNH: `[warn]` for problems, `[info]` for notes.
 - **Machine:** 32-bit Java, few CPU threads, swap in use while RAM is full, little disk space left.
 - **Chunks:** a chunk loaded over and over is a problem only when loading and unloading chunks takes 2% of the
   server thread or more, else a note. Many ticking tile entities in one chunk are a note.
-- **Mods and setup:** a mod taking a large share by itself, an entity pile-up in one chunk, Thermos (or another
-  Bukkit on Forge server) and its share, and an Opis profiling run going on while spark recorded.
+- **Mods and setup:** a mod taking a large share by itself, Angelica before 2.2.36 stalling on deleted textures, an
+  entity pile-up in one chunk, Thermos (or another Bukkit on Forge server) and its share, and an Opis profiling run
+  going on while spark recorded.
 
 ### Health reports
 

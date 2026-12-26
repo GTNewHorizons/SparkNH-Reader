@@ -2925,6 +2925,24 @@ def pauses_game(name: str) -> bool:
     return not any(word in name for word in ("Concurrent", "Cycles"))
 
 
+def _texture_delete_stall(view: View) -> tuple[float, dict[str, float]]:
+    """Time Angelica before 2.2.36 stalls in by shrinking each deleted texture with an upload (Angelica #2286), and
+    the mods that deleted them."""
+    frames, owners = view.thread.frames, view.owners()
+    total, by_mod = 0.0, defaultdict(float)
+    for i, f in enumerate(frames):
+        up = view.parent[i]
+        if f.method != "texImage2D" or up < 0 or not frames[up].key.endswith("GLStateManager.deferDeleteTexture"):
+            continue
+        total += view.total[i]
+        mine = owners[up]
+        while up >= 0 and (owners[up] == mine or owners[up] in NOT_MODS):
+            up = view.parent[up]
+        if up >= 0:
+            by_mod[owners[up]] += view.total[i]
+    return total, by_mod
+
+
 def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -> None:
     whole, thread = view.whole, view.thread.name.lower()
     of = "of the slow ticks" if p.ticked else f"of the {thread}'s time"
@@ -2975,6 +2993,14 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
         warn.append(
             f"An Opis profiling run was on while spark recorded: Opis's timers take {_pct(cost, whole).strip()}"
             f" {of} and slow what they time (tile entities, events); record again without one"
+        )
+    stall, deleting = _texture_delete_stall(view)
+    if stall >= whole * 0.05:
+        who = [_mod_name(m) for m, ms in sorted(deleting.items(), key=lambda kv: -kv[1]) if ms >= 0.1 * stall]
+        by = f" (deleted by {', '.join(who)})" if who else ""
+        warn.append(
+            f"Angelica stalls the graphics driver when textures are deleted{by}: {_pct(stall, whole).strip()} {of}."
+            " Fixed in Angelica 2.2.36: update it"
         )
     # Waiting on the graphics card is no work of the mod that waits (the frame limiter is out of own_by_package).
     waits = [parts.get(label, (0.0, {}))[1] for label in (GPU, SWAP)]

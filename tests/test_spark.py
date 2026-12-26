@@ -529,6 +529,30 @@ def test_client_waits_by_pacer_and_buffer_swap():
     assert any(f.text.startswith("Showing finished frames takes 50% of the client thread's time") for f in found)
 
 
+def test_angelica_texture_delete_stall():
+    def profile(upload_ms: float, deleting: bool = True) -> spark.Profile:
+        gl = "com.gtnewhorizons.angelica.glsm.GLStateManager"
+        frames = [
+            spark.Frame("net.minecraft.client.Minecraft", "runTick", 0, [100], [1]),
+            spark.Frame("betterquesting.api2.client.gui.CanvasQuestLine", "release", 0, [upload_ms], [2]),
+            spark.Frame("net.minecraft.client.renderer.texture.TextureUtil", "deleteTexture", 0, [upload_ms], [3]),
+            spark.Frame(gl, "deferDeleteTexture" if deleting else "glTexImage2D", 0, [upload_ms], [4]),
+            spark.Frame("com.gtnewhorizons.angelica.lwjgl3.Lwjgl3GLRenderBackend", "texImage2D", 0, [upload_ms], [5]),
+            spark.Frame("org.lwjgl.opengl.GL11C", "nglTexImage2D", 0, [upload_ms], []),
+        ]
+        return spark.Profile(client=True, threads=[spark.Thread("Client thread", frames, [0], [100])])
+
+    told = (
+        "Angelica stalls the graphics driver when textures are deleted (deleted by BetterQuesting): 90.0% of the"
+        " client thread's time. Fixed in Angelica 2.2.36: update it"
+    )
+    found = found_in(profile(90))
+    assert told in found and not any(f.startswith("Angelica takes") for f in found)  # one warning
+    assert not any("textures are deleted" in f for f in found_in(profile(2)))
+    ordinary = found_in(profile(90, deleting=False))  # an upload that is no delete
+    assert not any("textures are deleted" in f for f in ordinary)
+
+
 def test_other_kinds_of_tick_work():
     kinds = {
         ("cpw.mods.fml.common.FMLCommonHandler", "onPostServerTick"): spark.TICK_HANDLERS,
