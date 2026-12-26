@@ -16,7 +16,7 @@ Installing it is in the [README](../README.md).
 
 Paste a link or a code and press Enter (or Load), or pick a saved profile from the list.
 
-![The overview of a profile whose slow ticks are mostly world generation](images/spark-overview.png)
+![The overview of a SparkNH profile: a busy server, over half its time in tile entities](images/spark-overview.png)
 
 | Tab | What it shows |
 |---|---|
@@ -35,7 +35,7 @@ Paste a link or a code and press Enter (or Load), or pick a saved profile from t
 - The thread picker switches every tab to another thread.
 - The saved profiles list shows when each was recorded and downloaded. The cross deletes one (it asks first).
 
-![The call tree of the same profile: chunk generation set off by a Galacticraft packet](images/spark-call-tree.png)
+![The call tree of the same profile: GregTech machines, and an output bus pushing items into AE2](images/spark-call-tree.png)
 
 ### Keys
 
