@@ -574,7 +574,7 @@ class MinuteParts(QWidget):
         marks = max(1, n // 6)
         for i in range(0, n, marks):
             w = self.columns[i][0]
-            at = spark.span_text(w.start - start) if w.start and start else str(i)
+            at = spark.span_text(w.start - start) if w.start and start else str(w.id)
             x = plot.left() + slot * (i + 0.5)
             p.drawText(QRectF(x - 40, plot.bottom() + 4, 80, 16), Qt.AlignmentFlag.AlignCenter, at)
         p.drawText(QPointF(self.LEFT, 16), "each minute's time, colours as above; click a minute to see only it")
@@ -589,10 +589,8 @@ class MinuteParts(QWidget):
             return
         w, stack = self.columns[i]
         start = self.profile.start if self.profile else 0
-        at = spark.span_text(w.start - start) if w.start and start else "?"
-        lines = [
-            f"Minute {w.id}, at {at}: TPS {w.tps:.1f}, median tick {w.mspt_median:.1f} ms, slowest {w.mspt_max:.0f} ms"
-        ]
+        at = f", at {spark.span_text(w.start - start)}" if w.start and start else ""
+        lines = [f"Minute {w.id}{at}: TPS {w.tps:.1f}, median tick {w.mspt_median:.1f} ms, slowest {w.mspt_max:.0f} ms"]
         lines += [f"  {label} {v:.1f}%" for label, v, _ in reversed(stack) if v >= 0.05]
         lines.append("Click: back to all minutes" if w.id in self.selected else "Click: only this minute")
         QToolTip.showText(event.globalPosition().toPoint(), "\n".join(lines), self)

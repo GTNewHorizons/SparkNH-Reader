@@ -190,7 +190,7 @@ def test_spark_metrics_and_health_report(open_window, monkeypatch):
         sw.digest = None
         sw.load()
         wait_for(lambda: sw.digest is not None)
-        assert sw.digest.view is None and "TPS fell to 12.0" in sw.findings.text()
+        assert sw.digest.view is None and "froze (TPS 12.0 then)" in sw.findings.text()
         assert not sw.tabs.isTabVisible(sw.tab_keys.index("calls")) and not sw.threads.isVisibleTo(sw)
         assert sw.cards["tps"].spark.shaded is None and not sw.parts.isVisibleTo(sw)
         assert sw.text.startswith("# spark health report hhh")
@@ -285,15 +285,15 @@ def test_spark_forced_chunks_tab(open_window, monkeypatch):
         sw.load()
         wait_for(lambda: sw.digest is not None)
         assert sw.tabs.isTabVisible(sw.tab_keys.index("forced"))
-        assert sw.tile_chunks.proxy.index(0, 6).data() == "gregtech" and not sw.tile_chunks.isColumnHidden(6)
+        assert sw.tile_chunks.proxy.index(0, 6).data() == "GregTech" and not sw.tile_chunks.isColumnHidden(6)
         assert "1200 chunks kept loaded by 3 chunk loading tickets" in sw.forced_summary.text()
         assert "3 of them are listed" in sw.forced_summary.text() and sw.forced_list.proxy.rowCount() == 3
-        assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "gregtech"
+        assert sw.forced_mods.proxy.rowCount() == 2 and sw.forced_mods.proxy.index(0, 0).data() == "GregTech"
         assert sw.forced_list.proxy.rowCount() == 3
         assert sw.forced_mods.isColumnHidden(5) and not sw.forced_mods.isColumnHidden(4)  # no ticket on an entity
         page, row = sw.forced_page, sw.forced_mods.proxy.index(0, 0)
         page._pick(0, row)  # gregtech in the Overworld: only its chunks
-        assert sw.forced_list.proxy.rowCount() == 2 and "gregtech" in page.heading.text()
+        assert sw.forced_list.proxy.rowCount() == 2 and "GregTech" in page.heading.text()
         assert page.show_all.isVisibleTo(page)
         page._pick(0, row)  # again: all
         assert sw.forced_list.proxy.rowCount() == 3 and page.heading.text() == "Chunks"
@@ -355,11 +355,11 @@ def test_spark_slow_ticks_tab_measured(open_window, monkeypatch):
         wait_for(lambda: sw.digest is not None)
         model = sw.slow_ticks.model_
         headers = [model.headerData(c, Qt.Orientation.Horizontal) for c in range(model.columnCount())]
-        assert headers[4:] == ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save", "Call tree"]
+        assert headers[4:] == ["Slowest world (ms)", "Outside ms", "Chunk loads", "Save", "Call tree"]
         first = [sw.slow_ticks.proxy.index(0, c).data() for c in range(4, 8)]  # the slowest: the save
         assert first == ["Personal World 180 300", "1200", "", "save"]
         second = [sw.slow_ticks.proxy.index(1, c).data() for c in range(4, 8)]
-        assert second == ["Personal World 180 80, Nether 20", "15", "34 (Nether)", ""]
+        assert second == ["Personal World 180 80 +1", "15", "34 (Nether)", ""]
         assert [sw.slow_ticks.proxy.index(r, 8).data() for r in (0, 1)] == ["slow tick 1", "slow tick 2"]
         names = [sw.threads.itemData(i) for i in range(sw.threads.count())]
         texts = [sw.threads.itemText(i) for i in range(sw.threads.count())]

@@ -71,7 +71,7 @@ TP_HINT = "Double click a chunk: copy a /tp command to it"
 FORCED_COLUMN = "Kept loaded by"  # the mods whose chunk loading tickets force the chunk
 TICK_COLUMNS = ["ms", "At", "Minute", "GC ms"]
 # SparkNH data version 3: what each tick did, measured
-TICK_DETAIL_COLUMNS = ["Slowest worlds (ms)", "Outside worlds ms", "Chunk loads", "Save"]
+TICK_DETAIL_COLUMNS = ["Slowest world (ms)", "Outside ms", "Chunk loads", "Save"]
 TICK_TREE_COLUMN = "Call tree"  # SparkNH 3: the slowest ticks have their own call tree
 # {calls}, {callers}, {summary} and {copy} are the host's keys for them (keys.ACTIONS).
 HINTS = {
@@ -831,9 +831,9 @@ class SparkWindow(QWidget):
         tables = QSplitter()
         tables.addWidget(Breakdown._section(_heading_small("Per minute: the listed slow ticks"), self.tick_minutes))
         tables.addWidget(Breakdown._section(_heading_small("The slowest ticks"), self.slow_ticks))
-        tables.setStretchFactor(0, 3)
-        tables.setStretchFactor(1, 2)
-        tables.setSizes([720, 480])
+        tables.setStretchFactor(0, 1)
+        tables.setStretchFactor(1, 1)
+        tables.setSizes([520, 680])
         page = QWidget()
         column = QVBoxLayout(page)
         column.setContentsMargins(0, 0, 0, 0)
@@ -1399,8 +1399,12 @@ class SparkWindow(QWidget):
             tps = sum(w.tps for w in picked) / len(picked)
             c["tps"].set(f"{tps:.1f}", f"in {which}", *self._tps_state(tps, tps))
         elif any(p.tps):
-            worst = min([t for t in p.tps if t > 0] + ([low] if low is not None else []))
-            state, label = self._tps_state(p.tps[0], worst)
+            state, label = self._tps_state(p.tps[0], min(t for t in p.tps if t > 0))
+            dips = [w.tps for w in p.windows if w.tps > 0]
+            if tps_series and not p.health:
+                dips += [v for t, v in zip(tps_series.times, tps_series.values, strict=False) if p.start <= t <= p.end]
+            if state == OK and min(dips, default=20.0) < 18:  # one dip is not a server that can't keep up
+                state, label = WARN, "dipped"
             detail = ""
             if p.tps[0] > 20.2:
                 detail = "over 20: making up for ticks it fell behind on"
@@ -1420,16 +1424,20 @@ class SparkWindow(QWidget):
             c["tick"].set(_ms(median), f"median in {which}", state, label, more=f"max {_ms(slowest)}")
         elif p.mspt.get("median"):
             t = p.mspt
+            froze = spark.longest_freeze(p)
             if t["median"] >= 50:
                 state, label = BAD, "over budget"
-            elif t["max"] >= 1000:
+            elif t["max"] >= 1000 or froze:
                 state, label = BAD, "froze"
             elif t["p95"] >= 50:
                 state, label = WARN, "stutters"
             else:
                 state, label = OK, "smooth"
             more = f"p95 {_ms(t['p95'])} · max {_ms(t['max'])}"
-            c["tick"].set(_ms(t["median"]), f"median, {which}; 50 ms keeps 20 TPS", state, label, more=more)
+            detail = f"median, {which}; 50 ms keeps 20 TPS"
+            if froze and froze[0] > t["max"] + 1:
+                detail = f"median, {which}; slowest in the profile {spark.ms_text(froze[0])} {froze[1]}"
+            c["tick"].set(_ms(t["median"]), detail, state, label, more=more)
         else:
             c["tick"].set("-", "not reported")
         spark_line(
@@ -1538,10 +1546,13 @@ class SparkWindow(QWidget):
         # A kind big in some minute gets its colour too, small as it is overall: backups, a world save
         spikes = {k for m in found.minutes for k, v in m.items() if k and v >= 0.05 * (sum(m.values()) or 1)}
         shown, idle, accounted = [], [], 0.0
-        for label, _ in spark.TICK_PARTS:  # colours in this fixed order; past the last colour, "other work"
+        sizes = {label: total for label, (total, _) in found.parts.items() if label != spark.IDLE}
+        kinds = [k for k, total in sizes.items() if total >= whole * 0.005 or k in spikes]
+        # Only so many colours: the biggest kinds get one, the rest is "other work"
+        coloured = set(sorted(kinds, key=lambda k: (k in spikes, sizes[k]), reverse=True)[: len(SERIES)])
+        for label, _ in spark.TICK_PARTS:
             total, by_mod = found.parts.get(label, (0.0, {}))
-            small = total < whole * 0.005 and (label not in spikes or label == spark.IDLE)
-            if small or (label != spark.IDLE and len(shown) == len(SERIES)):
+            if label not in coloured and (label != spark.IDLE or total < whole * 0.005):
                 continue
             accounted += total
             mods = spark.top_mods_text(by_mod, whole, 5)
@@ -1552,7 +1563,9 @@ class SparkWindow(QWidget):
                 shown.append((label, total / whole, tip, len(shown)))
         other = max(0.0, whole - accounted)
         if other >= whole * 0.005:
-            shown.append(("other work", other / whole, "\nTicking worlds, players, events and the rest", -1))
+            rest = sorted((k for k in kinds if k not in coloured), key=lambda k: -sizes[k])
+            tip = "".join(f"\n{k} {100 * sizes[k] / whole:.1f}%" for k in rest)
+            shown.append(("other work", other / whole, f"{tip}\nTicking worlds, players and the rest", -1))
         self.parts.set_parts(shown + idle)
         self.part_slots = {label: slot for label, _, _, slot in shown + idle if slot != -1}
 
@@ -1819,11 +1832,13 @@ class SparkWindow(QWidget):
                 _item(str(t.gc) if t.gc else "", t.gc),
             ]  # fmt: skip
             if measured:
-                where = ", ".join(f"{w} {ms:.0f}" for w, ms in t.worlds if ms >= 0.5)
+                worlds = [f"{w} {ms:.0f}" for w, ms in t.worlds if ms >= 0.5]
+                where = worlds[0] + (f" +{len(worlds) - 1}" if len(worlds) > 1 else "") if worlds else ""
                 slowest = t.worlds[0][1] if t.worlds else 0.0
                 loads = f"{t.chunk_loads}" + (f" ({t.load_world})" if t.load_world else "") if t.chunk_loads else ""
                 row += [
-                    _item(where, slowest), _item(f"{t.outside_worlds:.0f}" if t.measured else "", t.outside_worlds),
+                    _item(where, slowest, tip="\n".join(worlds)),
+                    _item(f"{t.outside_worlds:.0f}" if t.measured else "", t.outside_worlds),
                     _item(loads, t.chunk_loads), _item("save" if t.save else "", int(t.save)),
                 ]  # fmt: skip
             if trees:

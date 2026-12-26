@@ -513,6 +513,90 @@ def test_client_frame_limit_is_headroom(monkeypatch):
     assert any("waits 60.0% of the time for the next frame" in f for f in found)
 
 
+def test_client_waits_by_pacer_and_buffer_swap():
+    frames = [
+        spark.Frame("net.minecraft.client.Minecraft", "runGameLoop", 0, [100], [1, 3]),
+        spark.Frame("com.gtnewhorizons.angelica.rendering.PacerCore", "beginFrame", 0, [40], [2]),
+        spark.Frame("com.gtnewhorizons.angelica.rendering.PacerSleeper", "sleepUntil", 0, [40], []),
+        spark.Frame("org.lwjglx.opengl.Display", "swapBuffers", 0, [50], [4]),
+        spark.Frame("org.lwjgl.sdl.SDLVideo", "SDL_GL_SwapWindow", 0, [50], []),
+    ]
+    p = spark.Profile(client=True, threads=[spark.Thread("Client thread", frames, [0], [100])])
+    parts = {label: total for label, (total, _) in spark.tick_parts(spark.View(p, p.threads[0])).items()}
+    assert parts == {spark.IDLE: 40, spark.SWAP: 50}
+    found = spark.findings(p, spark.View(p, p.threads[0]))
+    assert not [f.text for f in found if f.level == "warn"]  # no mod's work
+    assert any(f.text.startswith("Showing finished frames takes 50% of the client thread's time") for f in found)
+
+
+def test_other_kinds_of_tick_work():
+    kinds = {
+        ("cpw.mods.fml.common.FMLCommonHandler", "onPostServerTick"): spark.TICK_HANDLERS,
+        ("net.minecraft.world.SpawnerAnimals", "findChunksForSpawning"): "mob spawning",
+        ("net.minecraft.world.WorldServer", "func_147456_g"): "block ticks",
+        ("net.minecraft.world.WorldServer", "tickUpdates"): "block ticks",
+        ("net.minecraft.world.gen.ChunkProviderServer", "unloadQueuedChunks"): "chunk unloading",
+        ("a.TileWireless", "onChunkUnload"): "chunk unloading",
+    }
+    n = len(kinds)
+    frames = [spark.Frame("net.minecraft.server.MinecraftServer", "tick", 0, [100], list(range(1, n + 1)))]
+    frames += [spark.Frame(cls, method, 0, [10], []) for cls, method in kinds]
+    p = spark.Profile(threads=[spark.Thread("Server thread", frames, [0], [100])])
+    parts = {label: total for label, (total, _) in spark.tick_parts(spark.View(p, p.threads[0])).items()}
+    assert parts == {spark.TICK_HANDLERS: 10, "mob spawning": 10, "block ticks": 20, "chunk unloading": 20}
+    assert any(f.endswith("other work 40.0%") for f in found_in(p))
+
+
+def one_slow_tick(ms: float, samples: int, save: int = 0) -> spark.Profile:
+    """A slow tick (data version 3, sampled every 10 ms) in a backup's wait for the chunk writes, after a save."""
+    refs = [
+        "net.minecraft.server.MinecraftServer.tick", "net.minecraft.server.MinecraftServer.saveAllWorlds",
+        "serverutils.task.backup.BackupRoutine.flushChunkSaves",
+        "net.minecraft.world.storage.ThreadedFileIOBase.waitForFinish", "java.lang.Thread.sleep",
+    ]  # fmt: skip
+    listed = ints(8, [70_500]) + floats(9, [ms]) + ints(10, [0]) + blob(12, "Overworld") + ints(13, [1])
+    listed += ints(14, [0]) + floats(15, [50]) + floats(16, [0]) + ints(17, [0]) + ints(18, [-1]) + ints(19, [save])
+    part = samples // 5
+    tree = num(1, 70_500) + flt(2, ms) + num(3, samples) + ints(4, [0, 1, 2, 3, 4]) + ints(5, [1, 1, 2, 1, 1])
+    tree += ints(6, [samples, part, 4 * part, 4 * part, 4 * part])
+    stats = dbl(1, 50) + num(2, 2400) + num(3, 1) + listed + b"".join(blob(20, r) for r in refs) + blob(21, tree)
+    # num(3) of the metadata is the interval in microseconds: 10 there, 10 ms here
+    p = spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=stats))
+    p.interval_us = 10_000
+    return p
+
+
+def test_a_freeze_says_what_it_did():
+    p = one_slow_tick(2_000, 200)
+    tick = p.slow_ticks.listed[0]
+    cause = spark.tick_cause(p, tick)
+    assert cause.startswith("backups 80% (mostly ServerUtilities), ") and cause.endswith("waitForFinish 80%")
+    text = spark.summary(p, "a")
+    assert f"[warn] A tick took 2.0 s at 1m10s (minute 2): {cause}\n" in text and f"mostly {cause}\n" in text
+    assert tick.save  # sent as no save: the backup turned saving off before SparkNH looked, its tree shows one
+
+
+def test_a_long_tick_without_samples_was_a_pause():
+    p = one_slow_tick(42_000, 10)
+    cause = spark.tick_cause(p, p.slow_ticks.listed[0])
+    assert cause.startswith("only 10 samples, so the whole process was most likely paused")
+    assert f"A tick took 42.0 s at 1m10s (minute 2): {cause}" in spark.summary(p, "a")
+    assert "Only 10 samples for that time" in spark.summary(p, "a", thread="slow tick 1")
+    assert not spark.tick_paused(p, one_slow_tick(2_000, 200).tick_threads[1])
+
+
+def test_mod_ids_read_as_names(monkeypatch):
+    table = {"gregtech": "GregTech", "gtPlusPlus": "GregTech", "chicken.chunkloaders": "ChickenChunks"}
+    monkeypatch.setattr(spark, "mod_packages", lambda: table)
+    p = spark.Profile(
+        forced=spark.ForcedChunks(1, 1, [spark.ForcedEntry("chickenchunks", "Nether", -1, 1, 1, 0, 0, [])])
+    )
+    classes = {"gregtech.A": "gregtech_nh", "gregtech.B": "gregtech_nh", "gtPlusPlus.C": "miscutils", "z.D": "zmod"}
+    spark._name_sources(p, classes, {"net.minecraft.X;tick;()V": "miscutils"}, {})
+    assert list(p.class_sources.values()) == ["GregTech", "GregTech", "GregTech", "zmod"]  # unknown: its id
+    assert list(p.method_sources.values()) == ["GregTech"] and p.forced.entries[0].mod == "ChickenChunks"
+
+
 def test_findings_on_ticks_machine_and_mods():
     p = spark.Profile(
         start=START, end=START + 21_000, ticks=26, mspt={"mean": 21, "max": 18_660, "median": 4, "p95": 6},
@@ -652,8 +736,8 @@ def test_thermos_recurring_freezes_and_autosaves():
         spark.Frame("net.minecraft.world.WorldServer", "saveAllChunks", 0, [4_000], []),  # 4% of the thread
         spark.Frame("thermos.wrapper.ChunkBlockHashMap", "get", 0, [3_000], []),
     ]
-    slow = (60_000, 1200, 19.0, 40, 1500, 0.1, 3, 200, -1, 900)  # each minute had a 1.5 s tick
-    minutes = [spark.Window(i, START + i * 60_000, *slow) for i in range(4)]
+    slow = [(60_000, 1200, 19.0, 40, 1500 + 10 * i, 0.1, 3, 200, -1, 900) for i in range(4)]  # a 1.5 s tick each
+    minutes = [spark.Window(i + 1, START + i * 60_000, *slow[i]) for i in range(4)]
     p = spark.Profile(
         start=START, end=START + 450_000, ticks=9_000, java="Temurin 1.8.0_512", windows=minutes,
         swap_used=800 * 2**20, ram_used=90 * spark.GIB, ram_total=120 * spark.GIB, os="Debian GNU/Linux 12",
@@ -661,11 +745,58 @@ def test_thermos_recurring_freezes_and_autosaves():
     )  # fmt: skip
     found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
     assert any(f.startswith("Ticks over 1 s in 4 of 4 minutes") and "--only-ticks-over 500" in f for f in found)
-    assert any(f.startswith("Each autosave (every 45 s) takes about 400 ms") for f in found)  # 10 saves in 9000 ticks
+    assert not any("autosave" in f for f in found)  # Bukkit's autosave has its own period: 4 s in all, no rhythm known
     assert "Thermos (Bukkit on Forge): its code and Bukkit's take 3.0% of the server thread" in found
     assert not any("Java 8" in f for f in found)  # Thermos runs only on Java 8
     assert not any("swap" in f for f in found)  # RAM is not full: Linux swaps idle pages anyway
     assert "with Thermos (Bukkit on Forge)" in spark.header(p, "abc")[0]
+
+
+def saving_profile(per_minute: list[float], cls: str = "a.Mod") -> spark.Profile:
+    n = len(per_minute)
+    frames = [
+        spark.Frame("net.minecraft.server.MinecraftServer", "run", 0, [60_000.0] * n, [1, 2]),
+        spark.Frame("net.minecraft.world.WorldServer", "saveAllChunks", 0, per_minute, []),
+        spark.Frame(cls, "work", 0, [30.0] * n, []),
+    ]
+    windows = [
+        spark.Window(i + 1, START + i * 60_000, 60_000, 1200, 20.0, 20, 90, 0.1, 3, 200, -1, 900) for i in range(n)
+    ]
+    return spark.Profile(
+        start=START, end=START + n * 60_000, ticks=1200 * n, windows=windows,
+        threads=[spark.Thread("Server thread", frames, [0], [60_000.0] * n)],
+    )  # fmt: skip
+
+
+def found_in(p: spark.Profile) -> list[str]:
+    return [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
+
+
+def test_autosaves_are_not_assumed_from_one_big_save():
+    steady = found_in(saving_profile([500.0] * 6))
+    assert any(f.startswith("Each autosave (every 45 s) takes about 375 ms") for f in steady)
+    once = [0.0, 0.0, 3_000.0, 0.0, 0.0, 0.0]  # /save-all, or a server with its own period
+    assert "World saving took 3.0 s in minute 3 (at 2m00s)" in found_in(saving_profile(once))
+    thermos = found_in(saving_profile([500.0] * 6, "thermos.wrapper.ChunkBlockHashMap"))
+    assert not any("autosave" in f for f in thermos)
+    p = saving_profile(once)
+    p.windows[2].mspt_max = 3_200  # the save is the freeze: one warning
+    said = [f for f in found_in(p) if "3.2 s" in f or "World saving took" in f]
+    assert said == ["A tick took 3.2 s in minute 3 (at 2m00s): the server froze, world saving 3.0 s of that minute"]
+
+
+def test_one_freeze_shows_in_two_minutes():
+    p = saving_profile([0.0] * 4)
+    for w, top in zip(p.windows, (9_000, 4_000, 4_000, 90), strict=True):
+        w.mspt_max = top
+    p.windows[0].duration = 8_000  # shorter than its slowest tick: that one began before the profile
+    assert [(w.id, ms) for w, ms in spark.freezes(p)] == [(2, 4_000)]
+    assert spark.longest_freeze(p) == (4_000, "in minute 2 (at 1m00s)")
+    assert "A tick took 4.0 s in minute 2 (at 1m00s): the server froze" in found_in(p)
+    p.windows[1].tps = 17.0  # 9 s of ticks lost, much of it that freeze's
+    assert not any("TPS fell" in f for f in found_in(p))
+    p.windows[1].tps = 10.0
+    assert any(f.startswith("TPS fell to 10.0 in minute 2") for f in found_in(p))
 
 
 def test_an_opis_run_during_the_profile_is_told():
@@ -788,7 +919,8 @@ def test_tile_entities():
     assert "By world (ticking/all): Overworld 1200/1240, Nether 0/10" in text
     assert "1200/1200  Overworld  x 56 z -24" in text and "0/10  Nether" not in text  # fewer than the busiest
     assert spark.busiest_tile_chunks(p, busiest=0, fullest=1) == [t.chunks[0]]  # then the fullest, here by total alone
-    assert "1200 ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200)" in text
+    note = "[info] 1200 ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200)"
+    assert note in text  # many, but nothing says they cost much
     calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, tiles=tile_stats(30))), "abc", None, None)
     assert "ticking tile entities in one chunk" not in calm
 
@@ -803,7 +935,7 @@ def chunk_load_stats(loads: int = 120) -> bytes:
     return out + blob(8, chunk) + blob(8, num(1, 1) + num(2, 7) + num(3, 7) + num(4, 5) + num(5, 5))
 
 
-def test_chunk_loads():
+def test_chunk_loads(monkeypatch):
     p = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats()))
     cl = p.chunk_loads
     assert (cl.loads, cl.unloads, cl.churning, cl.min_loads) == (150, 140, 3, 4)
@@ -819,7 +951,11 @@ def test_chunk_loads():
     assert "## Chunk loads in the last 1m30s of the profile: 150 loads" in spark.summary(rotated, "abc")
     assert "3 chunks loaded 4 times or more" in text
     assert "   120  Overworld  x 56 z -24        PartStorageBus.onNeighborChanged (Applied Energistics 2) 90" in text
-    assert "A chunk was loaded 120 times, Overworld x 56 z -24 by PartStorageBus.onNeighborChanged" in text
+    churn = "A chunk was loaded 120 times, Overworld x 56 z -24 by PartStorageBus.onNeighborChanged"
+    assert f"[info] {churn}" in text and "takes 0.0% of the server thread" in text  # it costs nothing
+    monkeypatch.setattr(spark, "churn_share", lambda p: 0.05)
+    costly = spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats()))
+    assert f"[warn] {churn}" in spark.summary(costly, "abc")
     assert "; 2 more chunks loaded 4+ times" in text and "x 120 z 120       no cause sampled" in text
     calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, chunk_loads=chunk_load_stats(10))), "abc", None, None)
     assert "A chunk was loaded" not in calm
@@ -889,13 +1025,13 @@ def test_forced_chunks():
 
     text = spark.summary(p, "abc", None, None)
     assert "## Forced chunks: 1200 chunks kept loaded by 3 chunk loading tickets" in text
-    assert "  1199      2  gregtech       Overworld" in text
+    assert "  1199      2  GregTech       Overworld" in text
     assert "     1      1  ChickenChunks  Nether (1 for players)" in text
-    assert "[info] 1200 chunks kept loaded by chunk loaders, most by gregtech (1199 in Overworld)\n" in text
+    assert "[info] 1200 chunks kept loaded by chunk loaders, most by GregTech (1199 in Overworld)\n" in text
     assert (
         "ticking tile entities in one chunk, Overworld x 56 z -24 (gregtech:pipe.fluid.steel 1200) [kept loaded" in text
     )
-    assert text.count("[kept loaded by gregtech]") == 2  # the finding and the busiest tile chunk
+    assert text.count("[kept loaded by GregTech]") == 2  # the finding and the busiest tile chunk
     small = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, forced=forced_stats(10))), "abc")
     assert "chunks kept loaded by chunk loaders" not in small and "## Forced chunks: 10 chunks" in small
     none = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, forced=num(1, 0))), "abc")
@@ -909,7 +1045,7 @@ def slow_tick_stats(longest: float = 1500, gc: int = 900, slow_gc: float = 900) 
     return out + ints(8, [10_000, 70_500]) + floats(9, [120, longest]) + ints(10, [0, gc])
 
 
-def test_world_save_rhythm():
+def test_world_save_rhythm(monkeypatch):
     def stats(starts: list[int], ms: list[float]) -> spark.SlowTicks:
         return spark.SlowTicks(listed=[spark.SlowTick(t, d, 0) for t, d in zip(starts, ms, strict=True)])
 
@@ -931,6 +1067,8 @@ def test_world_save_rhythm():
     assert "The long ticks come every 44.9s (6 times, from 39.6s): Minecraft's world save, every 900 ticks." in text
     assert "Writing the changed chunks takes that long" in text and "see Chunk loads" not in text
     both = gtnh_profile(sparknh_data=2, slow_ticks=dbl(1, 50) + listed, chunk_loads=churn_with_unloads())
+    assert "see Chunk loads" not in spark.summary(spark.parse(both), "a")  # those loads cost nothing
+    monkeypatch.setattr(spark, "churn_share", lambda p: 0.05)
     churned = spark.summary(spark.parse(both), "a")
     assert '(see Chunk loads: "unloads queued by WorldServer.saveAllChunks")' in churned
     assert "chunk loaders on those chunks stop that churn" in churned and "Writing the changed" not in churned
@@ -986,7 +1124,7 @@ def test_measured_slow_ticks():
     assert first.outside_worlds == 15
     assert second.worlds == (("Personal World 180", 300),) and second.save and second.load_world == ""
     assert spark.tick_details_text(first) == (
-        "Personal World 180 80 ms, Nether 20 ms, the other worlds 5 ms; outside the worlds 15 ms; 34 chunk load(s)"
+        "Personal World 180 80 ms, Nether 20 ms, the other worlds 5 ms; outside the worlds 15 ms; 34 chunk loads"
         " (Nether)"
     )
     assert spark.tick_details_text(second) == "Personal World 180 300 ms; outside the worlds 1.2 s (world save)"
@@ -1087,7 +1225,9 @@ def test_measured_world_saves():
     listed += blob(12, "Overworld") + ints(13, [1] * 3) + ints(14, [0] * 3) + floats(15, [50] * 3)
     listed += floats(16, [0] * 3) + ints(17, [0] * 3) + ints(18, [-1] * 3) + ints(19, [1] * 3)
     text = spark.summary(spark.parse(gtnh_profile(sparknh_data=3, slow_ticks=dbl(1, 50) + listed)), "a")
-    assert "3 of the long ticks ran Minecraft's world save (measured; it runs every 900 ticks)." in text
+    assert (
+        "3 of the long ticks ran Minecraft's world save (measured; it runs every 900 ticks), typically 400 ms." in text
+    )
 
 
 def test_slow_ticks():
@@ -1102,13 +1242,13 @@ def test_slow_ticks():
     assert "GC paused the game for 900 ms of that (22.5%)" in text
     assert "By length: 50-100 ms: 30, 100-200 ms: 6, 200-500 ms: 2, 500-1000 ms: 1, 1000-5000 ms: 1" in text
     assert "    1500 ms  at 1m10s (minute 2)  GC 900 ms" in text and "     120 ms  at 10.0s (minute 1)" in text
-    assert "1 tick(s) of 1.0 s or more, the longest 1500 ms at 1m10s (minute 2), GC 900 ms of it" in text
+    assert "A tick took 1.5 s at 1m10s (minute 2), GC 900 ms of it: the server froze" in text
     assert "## Slow ticks during the profile:" in text
     assert "GC pauses are" not in text
     gc_bound = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(slow_gc=2500))), "a")
     assert "GC pauses are 62.5% of the time in slow ticks (2.5 s)" in gc_bound
     calm = spark.summary(spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats(800, 0))), "a")
-    assert "tick(s) of 1.0 s" not in calm and "     800 ms  at 1m10s (minute 2)" in calm
+    assert "A tick took" not in calm and "     800 ms  at 1m10s (minute 2)" in calm
     later = spark.parse(gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats() + num(11, 60_000)))
     assert later.slow_ticks.since == 60_000
     assert "## Slow ticks in the last 1m00s of the profile: 40 of 2400" in spark.summary(later, "a")
@@ -1122,7 +1262,7 @@ def test_one_frozen_tick_one_warning():
     frozen = gtnh_profile(sparknh_data=2, slow_ticks=slow_tick_stats())
     frozen = frozen.replace(window(101, START + 60_000, 70.0), window(101, START + 60_000, 1500.0))
     text = spark.summary(spark.parse(frozen), "abc")
-    assert "1 tick(s) of 1.0 s or more" in text and "A tick took" not in text
+    assert text.count("A tick took") == 1
     without = gtnh_profile().replace(window(101, START + 60_000, 70.0), window(101, START + 60_000, 1500.0))
     assert "A tick took 1.5 s" in spark.summary(spark.parse(without), "abc")
 
@@ -1177,8 +1317,8 @@ def test_metrics_of_the_last_hour():
     assert "Heap used: 2.0 GiB -> 5.0 GiB of 8.0 GiB max" in hour and "World: players 2; entities 1000 -> 1192" in hour
     assert "Ping (the players' median): typical 45 ms" in hour
     found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
-    assert "TPS fell to 12.0 28m00s before the profile, while the profile saw none of it: record while it lags" in found
-    assert "A tick took 1.5 s 28m00s before the profile: the server froze" in found
+    assert "A tick took 1.5 s 28m00s before the profile: the server froze (TPS 12.0 then)" in found  # one event
+    assert not any("TPS fell" in f for f in found)
     assert any(f.startswith("The heap's low point (after GCs) rose from 2.0 GiB to") for f in found)
     calm = spark.parse(gtnh_profile(metrics=metrics_bytes(begin, n)))
     assert not any("TPS fell" in f.text or "heap's low" in f.text for f in spark.findings(calm, None))
@@ -1209,7 +1349,10 @@ def test_health_report(tmp_path):
     text = spark.summary(p, "abc")
     assert text.startswith("# spark health report abc: Forge 10.13.4.1614, GTNH 2.8.0, Minecraft 1.7.10, spark v1.0.3")
     assert "statistics and the last hour's metrics, no call tree" in text and "## Worst minutes" in text
-    assert "TPS fell to 12.0 33m20s before the report" in text and "lowest 12.0 33m20s before the report" in text
+    assert (
+        "33m20s before the report: the server froze (TPS 12.0 then)" in text
+        and "lowest 12.0 33m20s before the report" in text
+    )
     file = tmp_path / "abc.sparkhealth"
     file.write_bytes(health_bytes())
     with pytest.raises(spark.ProfileError, match="health report"):
@@ -1242,11 +1385,18 @@ def test_right_after_startup_and_catching_up():
     p.windows[0].mspt_max = 1500
     found = [f.text for f in spark.findings(p, spark.View(p, p.threads[0]))]
     assert found[0].startswith("Recorded 40.0s after the server finished starting")
-    assert "A tick took 1.5 s during the profile: the server froze" in found
+    assert "(likely the 1.5 s tick during the profile too)" in found[0]
+    assert not any(f.startswith("A tick took 1.5 s during") for f in found)  # one freeze, one warning
     catching = next(f for f in found if f.startswith("TPS 21.0 is over 20"))
     assert "(it fell to 12.0 40.0s before the profile)" in catching
     header = "\n".join(spark.header(p, "abc"))
     assert "up 2m40s (Java 4m00s, loading included)" in header
+    p.end = p.start + 3_600_000  # an hour's profile: its start is a small part of it
+    p.uptime_ms = 3_640_000
+    found = spark.findings(p, None)
+    assert not any("finished starting" in f.text for f in found)
+    assert any(f.text.startswith("The profile's first 4m20s are within 5 minutes") and f.level == "info" for f in found)
+    p.end = p.start + 120_000
     p.uptime_ms = 30 * 60_000
     assert not any("finished starting" in f.text for f in spark.findings(p, None))
 

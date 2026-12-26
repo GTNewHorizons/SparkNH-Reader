@@ -106,16 +106,23 @@ Rules of thumb for GTNH: `[warn]` for problems, `[info]` for notes.
 - **Startup:** a profile recorded in the first 5 minutes after the server finished starting, when loading and
   catching up can fill it. TPS over 20: the server making up for ticks it lost, which hides that it fell behind.
 - **Ticks:** frozen ticks; when they recur, the command that records only those. Low TPS, also worked out from
-  the ticks the profile counted. Autosaves long enough to stutter. Low TPS or a frozen tick in the hour before
-  the profile that the profile itself did not catch (the first 5 minutes after the start are left out).
+  the ticks the profile counted, unless a freeze already explains it. Long world saves, per autosave only where the
+  rhythm is known (Bukkit servers have their own). Low TPS or a frozen tick in the hour before the profile that the
+  profile itself did not catch (the first 5 minutes after the start are left out).
+  With SparkNH's call trees a frozen tick says what it did, for example "backups 82% (mostly ServerUtilities)". Far
+  fewer samples than its length should give means the whole process was paused, so no mod is to blame.
 - **Locks:** in a lock profile, how long the main thread waited for locks, and in which mods.
 - **Where the time goes:** entities, tile entities, world generation, chunk loading, lighting, saving, backups and
-  network, with the mods behind each. On a client also rendering, client ticks and waiting for the GPU. Work set
+  network, mods' server and world tick handlers, mob spawning, block ticks and chunk unloading, with the mods behind
+  each, and what is left as other work. On a client also rendering, client ticks, waiting for the GPU and showing the
+  finished frame (GPU or vsync, not the work of the mod that swaps the buffers). Work set
   off inside other work counts for the inner kind: world generation set off by a packet is world generation.
 - **Headroom:** how long the main thread waits, between ticks on a server, for the next frame on a client.
 - **Memory:** long GC pauses (a single one at world load is only a note), a small heap, a nearly full one, a
   heap whose low point after GCs keeps rising over the last hour.
 - **Machine:** 32-bit Java, few CPU threads, swap in use while RAM is full, little disk space left.
+- **Chunks:** a chunk loaded over and over is a problem only when loading and unloading chunks takes 2% of the
+  server thread or more, else a note. Many ticking tile entities in one chunk are a note.
 - **Mods and setup:** a mod taking a large share by itself, an entity pile-up in one chunk, Thermos (or another
   Bukkit on Forge server) and its share, and an Opis profiling run going on while spark recorded.
 
@@ -150,7 +157,8 @@ what grew, which is how a leak shows.
   - A mixin's suffix stays: `renderWorld$surround`.
 - **Mods:** SparkNH profiles say which mod a class comes from, and which mod's mixin merged a method into another
   class: its `handler$...` frames in Minecraft's classes count for that mod. Upstream spark's don't, so the reader
-  ships a table of package prefixes per mod. A package it doesn't know shows as `<package>?`.
+  ships a table of package prefixes per mod, which also names the mod ids SparkNH sends (`gregtech_nh` is GregTech).
+  A package it doesn't know shows as `<package>?`.
 - **Own time per mod:** time in libraries (Java, netty, fastutil, guava, LWJGL…) and native code counts for the
   nearest mod up the call stack, else Minecraft or Forge. A backup's disk writes count for the backup mod.
 - **Waiting:** the main thread's sleep until the next tick (or, on a client, the next frame) is listed as

@@ -188,6 +188,7 @@ class Thread:
     roots: list[int]
     times: list[float]
     tick: int = -1  # a slow tick's call tree (see _tick_threads): when the tick started, ms since the profile started
+    samples: int = 0  # how many samples a slow tick's tree has
 
 
 @dataclass
@@ -254,7 +255,7 @@ class TileEntities:
 
 @dataclass
 class ForcedEntry:
-    mod: str  # the mod id the tickets were requested for
+    mod: str  # the mod the tickets were requested for
     world: str
     dimension: int
     tickets: int
@@ -712,7 +713,7 @@ def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
         part = f", first {ms_text(covered)} sampled" if covered < duration else ""
         per = covered / max(1, tree.int(3))
         thread = Thread(f"slow tick {n} ({ms_text(duration)} at {span_text(start)}{part})", [], [], [0.0] * columns)
-        thread.tick = start
+        thread.tick, thread.samples = start, tree.int(3)
         thread.times[column] = covered
         merged.times[column] += covered
         mine: list[int] = []  # each frame's merged frame
@@ -733,6 +734,19 @@ def _tick_threads(p: Profile, root: "_Msg") -> list[Thread]:
             mine.append(m)
         out.append(thread)
     return out if len(out) > 1 else []
+
+
+def _mark_saves(p: Profile) -> None:
+    """SparkNH misses the world save of a tick that also starts a ServerUtilities backup: the tick's tree shows it."""
+    ticks = {t.start: t for t in p.slow_ticks.listed if t.measured} if p.slow_ticks else {}
+    for thread in p.tick_threads[1:]:
+        saving = sum(
+            sum(f.times)
+            for f in thread.frames
+            if f.cls.endswith("MinecraftServer") and f.method in ("saveAllWorlds", "func_71267_a")
+        )
+        if thread.tick in ticks and saving >= 0.1 * sum(thread.times):
+            ticks[thread.tick].save = True
 
 
 def _version(platform: "_Msg") -> str:
@@ -785,7 +799,8 @@ def _statistics(p: Profile, platform: "_Msg", stats: "_Msg", system: "_Msg", sou
     p.swap_used, p.swap_total = system.msg(2).msg(2).int(1), system.msg(2).msg(2).int(2)
     p.disk_used, p.disk_total = system.msg(4).int(1), system.msg(4).int(2)
     p.jvm = system.msg(9).str(1)
-    p.os = " ".join(x for x in (osm.str(2), osm.str(3), osm.str(1)) if x)
+    name, version = osm.str(2), osm.str(3)  # FreeBSD's name has its version already
+    p.os = " ".join(x for x in (name, "" if version in name else version, osm.str(1)) if x)
     p.java = " ".join(x for x in (java.str(1), java.str(2)) if x)
     p.vm_args = java.str(4)
     # Minecraft, Forge, FML and MCP come as mods too, marked built in.
@@ -797,6 +812,29 @@ def _window(wid: int, w: "_Msg") -> Window:
         wid, w.int(11), w.int(13), w.int(1), w.double(4), w.double(5), w.double(6), w.double(2),
         w.int(7), w.int(8), w.int(9), w.int(10),
     )  # fmt: skip
+
+
+def _plain(name: str) -> str:
+    return re.sub(r"[\W_]", "", name).lower()
+
+
+def _name_sources(p: Profile, classes: dict[str, str], methods: dict[str, str], lines: dict[str, str]) -> None:
+    """Keep who classes and mixins come from, by mod name: SparkNH sends mod ids (gregtech_nh), upstream spark names
+    (GregTech). An id takes the name the shipped table gives most of its classes, else the name that reads like it."""
+    votes: dict[str, dict[str, int]] = defaultdict(lambda: defaultdict(int))
+    for cls, mod in classes.items():
+        votes[mod][_table_mod(cls)] += 1
+    names = {mod: max(found, key=lambda name: found[name]) for mod, found in votes.items()}
+    alike = {_plain(name): name for name in mod_packages().values()}
+
+    def named(mod: str) -> str:
+        return names.get(mod) or alike.get(_plain(mod)) or mod
+
+    p.class_sources = {k: named(mod) for k, mod in classes.items()}
+    p.method_sources = {k: named(mod) for k, mod in methods.items()}
+    p.line_sources = {k: named(mod) for k, mod in lines.items()}
+    for e in p.forced.entries if p.forced else []:
+        e.mod = named(e.mod)
 
 
 def parse(data: bytes) -> Profile:
@@ -816,12 +854,10 @@ def parse(data: bytes) -> Profile:
         ticks=meta.int(12),
         comment=meta.str(6),
         engine="async" if meta.int(16) == 1 else "java",
-        class_sources=root.str_map(3),
-        method_sources=root.str_map(4),
-        line_sources=root.str_map(5),
         metrics=_metrics(meta.msg(18)),
     )
     _statistics(p, meta.msg(7), meta.msg(8), meta.msg(9), meta.msgs(13))
+    _name_sources(p, root.str_map(3), root.str_map(4), root.str_map(5))
     for t in root.msgs(2):
         p.threads.append(Thread(t.str(1), _frames(p, t), t.ints(5), t.doubles(4)))
     stats_by_id = root.msg_map(7, int_keys=True)
@@ -830,6 +866,7 @@ def parse(data: bytes) -> Profile:
     p.chunk_loads = _chunk_loads(root)
     p.slow_ticks = _slow_ticks(root)
     p.tick_threads = _tick_threads(p, root)
+    _mark_saves(p)
     return p
 
 
@@ -841,6 +878,7 @@ def parse_health(data: bytes) -> Profile:
     windows = sorted(root.msg_map(2, int_keys=True).items())
     p = Profile(health=True, end=taken, metrics=_metrics(meta.msg(9)))
     _statistics(p, meta.msg(2), meta.msg(3), meta.msg(4), meta.msgs(7))
+    _name_sources(p, {}, {}, {})
     p.windows = [_window(i, w) for i, (_, w) in enumerate(windows, 1)]
     p.start = min((w.start for w in p.windows if w.start), default=taken)
     return p
@@ -1338,6 +1376,12 @@ def mod_packages() -> dict[str, str]:
     return tomllib.loads(text)
 
 
+def _table_mod(cls: str) -> str:
+    """The mod the shipped table gives a class, "" when it has none."""
+    parts, table = cls.split(".")[:-1] or [cls], mod_packages()
+    return next((mod for end in range(len(parts), 0, -1) if (mod := table.get(".".join(parts[:end])))), "")
+
+
 def is_native(cls: str) -> bool:
     """A frame of the JVM or the OS (async-profiler reports those), not a Java class."""
     return cls.startswith(("native", "/")) or ".so" in cls
@@ -1352,12 +1396,9 @@ def package_of(cls: str, sources: dict[str, str] | None = None) -> str:
             return name
     if is_native(cls):
         return "native code"
+    if mod := _table_mod(cls):
+        return mod
     parts = cls.split(".")[:-1] or [cls]
-    table = mod_packages()
-    for end in range(len(parts), 0, -1):
-        mod = table.get(".".join(parts[:end]))
-        if mod:
-            return mod
     if parts[0] in _TLDS or (len(parts) > 1 and parts[1] == "mods"):
         guess = ".".join(parts[:3])
     else:
@@ -2057,16 +2098,63 @@ def minute_text(p: Profile, w: Window) -> str:
     return f"in minute {w.id}{at}"
 
 
+def _slow_ticks_known(p: Profile) -> bool:
+    return bool(p.slow_ticks and p.slow_ticks.listed)
+
+
+def freezes(p: Profile) -> list[tuple[Window, float]]:
+    """The minutes with a tick of 1 s or more, and its ms. spark's slowest tick of a minute covers the 60 s before the
+    minute's end, so a short minute can repeat the one before it, or tell of a tick from before the profile."""
+    out, last = [], 0.0
+    for w in p.windows:
+        if not w.ticks:
+            continue
+        top = w.mspt_max
+        if top >= TICK_SPIKE_MS and abs(top - last) >= 1 and not 0 < w.duration <= top:
+            out.append((w, top))
+        last = top
+    return out
+
+
+def longest_freeze(p: Profile) -> tuple[float, str] | None:
+    """The profile's longest tick when it took 1 s or more: its ms and when it was."""
+    if _slow_ticks_known(p):
+        t = max(p.slow_ticks.listed, key=lambda t: t.duration)
+        return (t.duration, slow_tick_when(p, t)) if t.duration >= TICK_SPIKE_MS else None
+    w, ms = max(freezes(p), key=lambda f: f[1], default=(None, 0.0))
+    return (ms, minute_text(p, w)) if w else None
+
+
+def _frozen_near(p: Profile, w: Window) -> float:
+    """ms of the ticks of 1 s or more in a minute and the ones next to it."""
+    if _slow_ticks_known(p):
+        long = [t for t in p.slow_ticks.listed if t.duration >= TICK_SPIKE_MS]
+        return sum(t.duration for t in long if abs(window_at(p, t.start) - w.id) <= 1)
+    return sum(ms for other, ms in freezes(p) if abs(other.id - w.id) <= 1)
+
+
 def _startup_findings(p: Profile, windows: list[Window], warn: list[str], info: list[str]) -> None:
     """A profile taken right after the server started, and TPS over 20: the server making up for lost ticks."""
-    started = p.uptime_ms - (0 if p.health else p.duration_ms)  # how long it had run when recording began
+    # A long profile only keeps its last hour: what counts is how long the server had run when that began.
+    began = max([p.start, *(w.start for w in p.windows[:1])])
+    started = max(0, p.uptime_ms - (0 if p.health else p.end - began))
     if p.uptime_ms and started < STARTUP_MS:
         what = "Taken" if p.health else "Recorded"
-        warn.insert(
-            0,
-            f"{what} {span_text(max(0, started))} after the server finished starting: loading worlds and catching"
-            " up on ticks can fill it; record again once it has run for 5 minutes",
-        )
+        starting = STARTUP_MS - started
+        if not p.health and starting < 0.25 * (p.end - began):
+            info.append(
+                f"The profile's first {span_text(starting)} are within 5 minutes of the server's start: slow ticks"
+                " there can be the worlds loading"
+            )
+        else:
+            freeze = ""
+            if not _slow_ticks_known(p) and len(frozen := freezes(p)) == 1:
+                freeze = f" (likely the {ms_text(frozen[0][1])} tick {minute_text(p, frozen[0][0])} too)"
+            warn.insert(
+                0,
+                f"{what} {span_text(started)} after the server finished starting: loading worlds and catching"
+                f" up on ticks can fill it{freeze}; record again once it has run for 5 minutes",
+            )
     fastest = max([p.tps[0]] + [w.tps for w in windows])
     if fastest > 20.2:
         tps = p.metrics.get("tps")
@@ -2094,19 +2182,21 @@ def _metric_findings(p: Profile, warn: list[str], info: list[str]) -> None:
         return Series([t for t, _ in kept], [v for _, v in kept]) if kept else None
 
     windows = [w for w in p.windows if w.ticks]
-    calm = p.health or (all(w.tps >= 18 for w in windows) and all(w.mspt_max < 1000 for w in windows))
-    tps = earlier("tps")
+    calm = p.health or (all(w.tps >= 18 for w in windows) and not freezes(p))
+    tps, slowest = earlier("tps"), earlier("tick max")
+    froze_at, longest = _peak(slowest) if slowest else (0, 0.0)
+    fell = ""
     if tps and calm and not p.client:
         t, low = _peak(tps, lowest=True)
-        if low < 18:
+        if low < 18 and longest >= TICK_SPIKE_MS and abs(t - froze_at) <= 60_000:
+            fell = f" (TPS {low:.1f} then)"
+        elif low < 18:
             missed = "" if p.health else ", while the profile saw none of it: record while it lags"
             warn.append(f"TPS fell to {low:.1f} {point_time(t, start, p.end, what)}{missed}")
-    slowest = earlier("tick max")
-    if slowest and calm:
-        t, top = _peak(slowest)
-        if top >= 1000:
-            game = "client" if p.client else "server"
-            warn.append(f"A tick took {ms_text(top)} {point_time(t, start, p.end, what)}: the {game} froze")
+    if calm and longest >= TICK_SPIKE_MS:
+        game = "client" if p.client else "server"
+        when = point_time(froze_at, start, p.end, what)
+        warn.append(f"A tick took {ms_text(longest)} {when}: the {game} froze{fell}")
     growth = heap_growth(m)
     if growth and growth[1] - growth[0] >= max(GIB, 0.15 * p.heap_max):
         low_first, low_last, minutes = growth
@@ -2435,7 +2525,10 @@ def tick_details_text(t: SlowTick) -> str:
     parts = [", ".join(worlds)] if worlds else []
     parts.append(f"outside the worlds {ms_text(t.outside_worlds)}" + (" (world save)" if t.save else ""))
     if t.chunk_loads:
-        parts.append(f"{t.chunk_loads} chunk load(s)" + (f" ({t.load_world})" if t.load_world else ""))
+        parts.append(
+            f"{t.chunk_loads} chunk load{'s' if t.chunk_loads != 1 else ''}"
+            + (f" ({t.load_world})" if t.load_world else "")
+        )
     return "; ".join(parts)
 
 
@@ -2496,6 +2589,8 @@ def slow_ticks(p: Profile, slowest: int = 10) -> list[str]:
         tree = trees.get(t.start, "")
         tree = f'  --thread "{tree}"' if tree else ""
         lines.append(f"{t.duration:8.0f} ms  {slow_tick_when(p, t)}{gc}{tree}")
+        if cause := tick_cause(p, t):
+            lines.append(f"             mostly {cause}" if not cause.startswith("only") else f"             {cause}")
         if details := tick_details_text(t):
             lines.append(f"             {details}")
     if p.tick_threads:
@@ -2592,6 +2687,8 @@ def thread_report(view: View, top_n: int, min_pct: float, max_lines: int, fold: 
     what = {"allocation": "allocation", "lock": "lock waiting"}.get(p.mode, "time")
     verb = {"allocation": "allocated", "lock": "waited"}.get(p.mode, "spent")
     lines = [f"\n## Thread {t.name}: {amount(p, view.whole)} {unit}, {len(t.frames)} frames"]
+    if tick_paused(p, t):
+        lines.append(f"Only {t.samples} samples for that time: {PAUSED}. The shares below say little.")
     lines.append(f"\n### Most own {what} ({verb} in the method itself, not in what it calls)")
     for key, value in sorted(view.own_by_method().items(), key=lambda kv: -kv[1])[:top_n]:
         lines.append(f"{_pct(value, view.whole)}  {key}")
@@ -2680,7 +2777,7 @@ def _is_worldgen(f: Frame) -> bool:
 
 # Where the main thread's time goes, by the kind of frame its time is under (MCP names, else the raw ones).
 # A frame inside another kind counts for the inner one: world generation set off by a packet is world generation.
-AUTOSAVE_TICKS = 900  # MinecraftServer saves every world this often (45 s at 20 TPS)
+AUTOSAVE_TICKS = 900  # MinecraftServer saves every world this often (45 s at 20 TPS); Bukkit servers have their own
 # Opis times these only during a profiling run of its own (else its hooks call a do-nothing profiler).
 OPIS_TIMERS = {
     f"mcp.mobius.opis.data.profilers.{name}"
@@ -2703,8 +2800,28 @@ _BLOCKING = (
     "java.util.concurrent.CompletableFuture.join",
 )  # fmt: skip
 _JDK = ("java.", "javax.", "jdk.", "sun.", "com.sun.")
-_FRAME_WAITS = ("FramePacer.beforePresent", "Display.sync")  # Angelica's frame pacer, vanilla's frame limit
+# Angelica's frame pacer (it sleeps before showing a frame, or before starting one), vanilla's frame limit
+_FRAME_WAITS = ("FramePacer.beforePresent", "PacerSleeper.sleepUntil", "Display.sync")
 GPU = "waiting for the GPU"
+SWAP = "showing frames (GPU or vsync)"
+_SWAPS = ("SDL_GL_SwapWindow", "glfwSwapBuffers", "nglfwSwapBuffers", "nSwapBuffers", "swapBuffers")
+TICK_HANDLERS = "mod tick handlers"
+_TICK_EVENTS = ("onPreServerTick", "onPostServerTick", "onPreWorldTick", "onPostWorldTick")
+
+
+def _is_block_tick(f: Frame) -> bool:
+    """Random block ticks and scheduled block updates; updateBlocks has no name in 1.7.10's own mappings."""
+    method = f.method.partition("$")[0]
+    named = method in ("updateBlocks", "tickUpdates") or method.endswith(("func_147456_g", "func_72955_a"))
+    return named and f.cls.startswith("net.minecraft.world.WorldServer")
+
+
+def _is_chunk_unload(f: Frame) -> bool:
+    if f.method in ("onChunkUnload", "func_76623_d"):  # tile entities get theirs apart from the chunk's own
+        return True
+    return f.key.endswith(("ChunkProviderServer.unloadQueuedChunks", "ChunkProviderServer.func_73156_b"))
+
+
 TICK_PARTS: list[tuple[str, Callable[[Frame], bool]]] = [
     ("entities", lambda f: f.method in ("updateEntityWithOptionalForce", "func_72866_a")),
     (
@@ -2722,9 +2839,14 @@ TICK_PARTS: list[tuple[str, Callable[[Frame], bool]]] = [
     ("world saving", lambda f: f.key.endswith(("MinecraftServer.saveAllWorlds", "WorldServer.saveAllChunks"))),
     ("backups", lambda f: "backup" in f.cls.lower()),
     ("network", lambda f: f.key.endswith("NetworkSystem.networkTick")),
+    (TICK_HANDLERS, lambda f: f.method in _TICK_EVENTS and f.cls.endswith("FMLCommonHandler")),
+    ("mob spawning", lambda f: f.cls.endswith("world.SpawnerAnimals")),
+    ("block ticks", _is_block_tick),
+    ("chunk unloading", _is_chunk_unload),
     ("rendering", lambda f: f.key.endswith(("EntityRenderer.updateCameraAndRender", "EntityRenderer.func_78480_b"))),
     ("client ticking", lambda f: f.key.endswith(("Minecraft.runTick", "Minecraft.func_71407_l"))),
     (GPU, lambda f: f.method in ("glClientWaitSync", "nglClientWaitSync", "glFinish", "nglFinish")),
+    (SWAP, lambda f: f.method in _SWAPS and f.cls.startswith("org.lwjgl")),
     (IDLE, lambda f: f.key.startswith("java.lang.Thread.sleep") or f.key.endswith(_FRAME_WAITS)),
 ]
 
@@ -2807,12 +2929,19 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
     whole, thread = view.whole, view.thread.name.lower()
     of = "of the slow ticks" if p.ticked else f"of the {thread}'s time"
     parts = tick_parts(view)
-    shown = []
+    shown, known = [], 0.0
     for label, _ in TICK_PARTS:
         total, by_mod = parts.get(label, (0.0, {}))
+        known += total
+        # Small in total, but all of it in a tick or two; SparkNH's slow ticks tell their saves themselves
+        saves = label == "world saving" and total < whole * 0.05 and not p.ticked and not _slow_ticks_known(p)
+        if saves and total and thread == "server thread":
+            top = max(by_mod, key=lambda m: by_mod[m], default="")
+            mostly = top and by_mod[top] >= 0.5 * total
+            _saving_findings(p, view, total, f", mostly {_mod_name(top)}" if mostly else "", warn)
         if label == IDLE or total < whole * 0.01:
             continue
-        mods = top_mods_text(by_mod, whole)
+        mods = top_mods_text(by_mod, whole) if label != SWAP else ""  # the driver's time, whoever swaps
         shown.append(f"{label} {_pct(total, whole).strip()}" + (f" ({mods})" if mods else ""))
         share = f"{100 * total / whole:.0f}% {of}"
         if label == "world generation" and total >= whole * 0.1:
@@ -2831,19 +2960,14 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
             warn.append(f"Backups take {share}")
         elif label == "world saving" and total >= whole * 0.05:
             warn.append(f"World saving takes {share}")
-        elif label == "world saving" and not p.ticked and p.ticks >= 2 * AUTOSAVE_TICKS:
-            each = total / (p.ticks / AUTOSAVE_TICKS)  # small in total, but all of it in one tick per autosave
-            if each >= 250:
-                by = f", mostly {mods}" if mods else ""
-                warn.append(
-                    f"Each autosave (every 45 s) takes about {ms_text(each)} on the {thread}{by}: a stutter each"
-                )
         elif label == "chunk loading from disk" and total >= whole * 0.1:
             warn.append(f"Loading chunks from disk takes {share}: a slow disk, or players flying fast")
         elif label == "lighting" and total >= whole * 0.15:
             warn.append(f"Light updates take {share}" + (f" ({mods})" if mods else ""))
         elif label == GPU and total >= whole * 0.15:
             info.append(f"The client waits for the graphics card {share}: the GPU limits the frame rate")
+        elif label == SWAP and total >= whole * 0.15:
+            info.append(f"Showing finished frames takes {share}: the GPU or vsync limits the frame rate, not a mod")
     totals = view.total_by_method()
     timing = sum(t for key, t in totals.items() if key.rpartition(".")[0] in OPIS_TIMERS)
     if timing >= whole * 0.005:  # a sample or two is a run starting or stopping, not one going on
@@ -2853,16 +2977,24 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
             f" {of} and slow what they time (tile entities, events); record again without one"
         )
     # Waiting on the graphics card is no work of the mod that waits (the frame limiter is out of own_by_package).
-    waits = [parts.get(GPU, (0.0, {}))[1]]
+    waits = [parts.get(label, (0.0, {}))[1] for label in (GPU, SWAP)]
     busy = {mod: value - sum(w.get(mod, 0.0) for w in waits) for mod, value in view.own_by_package().items()}
     for mod, value in sorted(busy.items(), key=lambda kv: -kv[1]):
         if value < whole * 0.15:
             break
         named = any(f"{_mod_name(mod)} " in w for w in warn)  # already blamed above
         if mod not in NOT_MODS and not named:
-            warn.append(f"{_mod_name(mod)} takes {_pct(value, whole).strip()} {of} in its own code")
+            kinds = [(by_mod.get(mod, 0.0), label) for label, (_, by_mod) in parts.items() if label not in (IDLE, SWAP)]
+            kinds.sort(reverse=True)
+            most = ", ".join(f"{label} {_pct(ms, whole).strip()}" for ms, label in kinds[:2] if ms >= whole * 0.03)
+            warn.append(
+                f"{_mod_name(mod)} takes {_pct(value, whole).strip()} {of}, library calls it makes included"
+                + (f": {most}" if most else "")
+            )
     if thread not in ("server thread", "client thread"):
         return
+    if shown and whole - known >= whole * 0.03:
+        shown.append(f"other work {_pct(whole - known, whole).strip()}")
     if shown:
         info.append(f"Where the {thread} goes: {'; '.join(shown)}")
     if p.ticked:  # slow ticks have no time between ticks to measure
@@ -2880,6 +3012,113 @@ def _thread_findings(p: Profile, view: View, warn: list[str], info: list[str]) -
         info.append(f"The {thread} waits {_pct(idle, whole).strip()} of the time between ticks (headroom)")
 
 
+def _saving_findings(p: Profile, view: View, total: float, by: str, warn: list[str]) -> None:
+    """Saves small in total but long at once. Plain Forge saves every 900 ticks; Bukkit servers have their own period,
+    and one long save in a whole profile (/save-all, a backup) says nothing about each autosave."""
+    minutes = [d.get("world saving", 0.0) for d in parts_by_window(view)] or [total]
+    ticks = sum(w.ticks for w in p.windows) or p.ticks  # a long profile only keeps its last hour
+    if not hybrid_server(p) and 2 * sum(ms > 0 for ms in minutes) >= len(minutes):
+        each = sum(minutes) / (ticks / AUTOSAVE_TICKS) if ticks >= 2 * AUTOSAVE_TICKS else 0.0
+        if each >= 250:
+            warn.append(
+                f"Each autosave (every 45 s) takes about {ms_text(each)} on the server thread{by}: a stutter each"
+            )
+        return
+    worst = max(range(len(minutes)), key=lambda i: minutes[i])
+    if minutes[worst] >= 1000:
+        w = p.windows[worst] if worst < len(p.windows) else None
+        when = minute_text(p, w) if w else "during the profile"
+        said = f"{ms_text(minutes[worst])}"
+        froze = next((f"A tick took {ms_text(ms)} {when}" for f, ms in freezes(p) if f is w), None)
+        same = next((i for i, text in enumerate(warn) if froze and text.startswith(froze)), None)
+        if same is not None and minutes[worst] >= 0.7 * w.mspt_max:  # the save is that freeze
+            warn[same] += f", world saving {said} of that minute{by}"
+        else:
+            warn.append(f"World saving took {said} {when}{by}")
+
+
+def tick_paused(p: Profile, thread: Thread) -> bool:
+    """A long tick with far fewer samples than its length should give: the profiler did not run either."""
+    length = sum(thread.times)
+    return length >= 500 and 0 < thread.samples * p.interval_us / 1000 < 0.25 * length
+
+
+PAUSED = "the whole process was most likely paused (machine suspended or snapshotted, a stalled disk, swapping)"
+
+
+def tick_cause(p: Profile, tick: SlowTick) -> str:
+    """What a slow tick with a call tree mostly did: "backups 82% (ServerUtilities), sleeping in ... 72%"."""
+    thread = next((t for t in p.tick_threads[1:] if t.tick == tick.start), None)
+    if thread is None or tick.gc >= 0.5 * tick.duration:
+        return ""
+    if tick_paused(p, thread):
+        return f"only {thread.samples} samples, so {PAUSED}"
+    view = View(p, thread)
+    out = []
+
+    def share(ms: float) -> str:
+        return f"{100 * ms / view.whole:.0f}%"
+
+    parts = {label: found for label, found in tick_parts(view).items() if label != IDLE}
+    label, (ms, by_mod) = max(parts.items(), key=lambda kv: kv[1][0], default=("", (0.0, {})))
+    mods = {m: v for m, v in view.own_by_package().items() if m not in NOT_MODS}
+    if ms >= 0.3 * view.whole:
+        main = max(by_mod, key=lambda m: by_mod[m], default="")
+        by = f" (mostly {_mod_name(main)})" if main and by_mod[main] >= 0.5 * ms else ""
+        out.append(f"{label} {share(ms)}{by}")
+    elif mods and (top := max(mods, key=lambda m: mods[m])) and mods[top] >= 0.3 * view.whole:
+        out.append(f"{_mod_name(top)} {share(mods[top])}")
+    waits = {k: v for k, v in view.own_by_method().items() if k.startswith(("sleeping in", "waiting for another"))}
+    wait = max(waits, key=lambda k: waits[k], default="")
+    if wait and waits[wait] >= 0.2 * view.whole:
+        out.append(f"{wait} {share(waits[wait])}")
+    return ", ".join(out)
+
+
+CHURN_SHARE = 0.02  # of the server thread: loading and unloading chunks below this is not worth a warning
+
+
+def churn_share(p: Profile) -> float:
+    """How much of the server thread loads and unloads chunks, new chunks' generation left out."""
+    if not p.threads or p.mode != "execution":
+        return 0.0
+    view = View.of(p)
+    loads = ("ChunkProviderServer.loadChunk", "ChunkProviderServer.func_73158_c")
+    loading = sum(ms for key, ms in view.total_by_method().items() if key.endswith(loads))
+    parts = tick_parts(view)
+    loading -= parts.get("world generation", (0.0, {}))[0]
+    return (max(0.0, loading) + parts.get("chunk unloading", (0.0, {}))[0]) / view.whole
+
+
+def _save_reason(p: Profile, saves: list[SlowTick], costly_churn: bool) -> str:
+    """What makes the world save's ticks long."""
+    churn = p.chunk_loads.chunks if p.chunk_loads else []
+    if costly_churn and any(
+        KNOWN_CAUSES.get(cause, "").startswith("world save") for c in churn for cause, _ in c.unload_causes
+    ):
+        return (
+            ' It unloads every chunk no player is near, and something loads them again (see Chunk loads: "unloads'
+            ' queued by WorldServer.saveAllChunks"); chunk loaders on those chunks stop that churn'
+        )
+    starts = {t.start for t in saves}
+    whole, saving, mods = 0.0, 0.0, defaultdict(float)
+    for thread in p.tick_threads[1:]:
+        if thread.tick not in starts or tick_paused(p, thread):
+            continue
+        view = View(p, thread)
+        ms, by_mod = tick_parts(view).get("world saving", (0.0, {}))
+        whole, saving = whole + view.whole, saving + ms
+        for mod, v in by_mod.items():
+            mods[mod] += v
+    if saving >= 0.3 * whole > 0:
+        by = f" (mostly {top})" if (top := top_mods_text(mods, whole)) else ""
+        return (
+            f" Writing the changed chunks is {100 * saving / whole:.0f}% of those with a call tree{by}: loaded machines"
+            " change their chunks all the time, so fewer loaded chunks make it shorter"
+        )
+    return " Writing the changed chunks takes that long: a slow disk, many changed chunks, or a mod's save code"
+
+
 def findings(p: Profile, view: View | None) -> list[Finding]:
     """What stands out for a GTNH server or client, by rules of thumb: problems first, then notes.
 
@@ -2891,45 +3130,44 @@ def findings(p: Profile, view: View | None) -> list[Finding]:
     return list(view.memo["findings"])
 
 
+RECORD_SLOW = "; to see what they do, record only the slow ones: /spark profiler start --only-ticks-over 500"
+
+
 def _findings(p: Profile, view: View | None) -> list[Finding]:
     warn: list[str] = []
     info: list[str] = []
     game = "client" if p.client else "server"
 
     windows = [w for w in p.windows if w.ticks]
-    slowest = max(windows, key=lambda w: w.mspt_max, default=None)
-    frozen = [w for w in windows if w.mspt_max >= 1000]
-    if slowest and len(frozen) >= 3:  # not a one-off: say how to see what those ticks do
-        at = f", {minute_text(p, slowest)}"
-        how = (
-            ""
-            if p.ticked
-            else "; to see what they do, record only the slow ones: /spark profiler start --only-ticks-over 500"
-        )
+    if not p.client:
+        _startup_findings(p, windows, warn, info)
+    frozen = [] if _slow_ticks_known(p) else freezes(p)  # SparkNH's slow ticks name those ticks themselves
+    starting = any(f"{ms_text(frozen[0][1])} tick" in text for text in warn) if frozen else False
+    if len(frozen) >= 3:  # not a one-off: say how to see what those ticks do
+        slowest, top = max(frozen, key=lambda f: f[1])
         warn.append(
-            f"Ticks over 1 s in {len(frozen)} of {len(windows)} minutes (the worst {ms_text(slowest.mspt_max)}{at}):"
-            f" they recur{how}"
+            f"Ticks over 1 s in {len(frozen)} of {len(windows)} minutes (the worst {ms_text(top)},"
+            f" {minute_text(p, slowest)}): they recur{'' if p.ticked else RECORD_SLOW}"
         )
-    elif slowest and slowest.mspt_max >= 1000:
-        if not (p.slow_ticks and p.slow_ticks.listed):  # SparkNH's slow ticks name that tick themselves
-            warn.append(f"A tick took {ms_text(slowest.mspt_max)} {minute_text(p, slowest)}: the {game} froze")
-    elif p.mspt.get("max", 0) >= 1000:  # before the profile started, or in a minute not recorded on its own
-        warn.append(f"A tick took {ms_text(p.mspt['max'])} in the last minute: the {game} froze")
+    elif frozen and not starting:
+        slowest, top = max(frozen, key=lambda f: f[1])
+        warn.append(f"A tick took {ms_text(top)} {minute_text(p, slowest)}: the {game} froze")
+    elif p.mspt.get("max", 0) >= 1000 and not any(w.mspt_max >= 1000 for w in windows):
+        warn.append(f"A tick took {ms_text(p.mspt['max'])} in the last minute: the {game} froze")  # in no minute
     seconds = p.duration_ms / 1000
     if p.ticks and seconds >= 10 and p.ticks / seconds < 18:
         rate = p.ticks / seconds
         warn.append(f"Only {p.ticks} ticks in {span_text(p.duration_ms)}: about {rate:.1f} TPS during the profile")
     elif windows and not p.client:
         lowest = min(windows, key=lambda w: w.tps)
-        if 0 < lowest.tps < 18:
+        lost = (1 - lowest.tps / 20) * 60_000
+        if 0 < lowest.tps < 18 and _frozen_near(p, lowest) < 0.4 * lost:  # else a freeze that is told already
             warn.append(f"TPS fell to {lowest.tps:.1f} {minute_text(p, lowest)} (20 is full speed)")
     if p.mspt.get("median", 0) >= 50:
         warn.append(f"Median tick {p.mspt['median']:.0f} ms: over the 50 ms a tick may take, so TPS is below 20")
     elif p.mspt.get("p95", 0) >= 50:
         info.append(f"1 tick in 20 takes over 50 ms (p95 {p.mspt['p95']:.0f} ms): short stutters")
     _metric_findings(p, warn, info)
-    if not p.client:
-        _startup_findings(p, windows, warn, info)
 
     during = any(g.collections for g in p.gc.values())
     for gc_name, g in (p.gc if during else p.gc_since_start).items():
@@ -2981,15 +3219,24 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
         _thread_findings(p, view, warn, info)
 
     busiest = max(p.chunks, key=lambda c: c.total, default=None)
-    if busiest and busiest.total >= 50:
+    dropped = p.entity_counts.get("Item", 0)
+    if busiest and dropped >= 500 and 50 <= busiest.total < 2 * busiest.counts.get("Item", 0):
+        c = busiest
+        warn.append(
+            f"{dropped} dropped items on the ground, {c.counts['Item']} of them in one chunk, {c.world}"
+            f" x {c.x * 16 + 8} z {c.z * 16 + 8}"
+        )
+        dropped = 0
+    elif busiest and busiest.total >= 50:
         c = busiest
         warn.append(
             f"{c.total} entities in one chunk, {c.world} x {c.x * 16 + 8} z {c.z * 16 + 8}"
             f" ({counts_text(c.counts, 3)}): a mob farm or items piling up"
         )
-    if p.entity_counts.get("Item", 0) >= 500:
-        warn.append(f"{p.entity_counts['Item']} dropped items on the ground")
+    if dropped >= 500:
+        warn.append(f"{dropped} dropped items on the ground")
     churn = p.chunk_loads.chunks[0] if p.chunk_loads and p.chunk_loads.chunks else None
+    churned = churn_share(p) if churn else 0.0
     if churn and churn.loads >= CHURN_LOADS:
         where = f"{churn.world} x {churn.x * 16 + 8} z {churn.z * 16 + 8}"
         by = f" by {causes_text(churn, p.class_sources, 2)}" if churn.causes else ""
@@ -2998,37 +3245,36 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
         )
         more = p.chunk_loads.churning - 1
         others = f"; {more} more chunks loaded {p.chunk_loads.min_loads}+ times" if more else ""
-        warn.append(f"A chunk was loaded {churn.loads} times, {where}{by}{unloads}{others}")
+        cost = f"; loading and unloading chunks takes {100 * churned:.1f}% of the server thread" if p.threads else ""
+        text = f"A chunk was loaded {churn.loads} times, {where}{by}{unloads}{others}{cost}"
+        (warn if churned >= CHURN_SHARE else info).append(text)
     st = p.slow_ticks
     worst = max(st.listed, key=lambda t: t.duration) if st and st.listed else None
     if worst and worst.duration >= TICK_SPIKE_MS:
         spikes = sum(n for lo, n in st.buckets if lo >= TICK_SPIKE_MS) or 1
-        gc = f", GC {worst.gc} ms of it" if worst.gc else ""
-        warn.append(
-            f"{spikes} tick(s) of {ms_text(TICK_SPIKE_MS)} or more, the longest {worst.duration:.0f} ms"
-            f" {slow_tick_when(p, worst)}{gc}"
-        )
+        gc = f", GC {ms_text(worst.gc)} of it" if worst.gc else ""
+        cause = f": {cause}" if (cause := tick_cause(p, worst)) else ""
+        when = f"{slow_tick_when(p, worst)}{gc}"
+        if spikes == 1:
+            warn.append(f"A tick took {ms_text(worst.duration)} {when}{cause or f': the {game} froze'}")
+        else:
+            how = "" if p.ticked or p.tick_threads or spikes < 3 else RECORD_SLOW
+            warn.append(f"{spikes} ticks of 1 s or more, the longest {ms_text(worst.duration)} {when}{cause}{how}")
     measured = bool(st and any(t.measured for t in st.listed))
-    saves = [t.start for t in measured_saves(st)] if measured else save_rhythm(st) if st and not p.client else []
-    if saves:
+    saved = measured_saves(st) if measured else []
+    if saved:
+        typical = sorted(t.duration for t in saved)[len(saved) // 2]
+        period = "" if hybrid else "; it runs every 900 ticks"
+        warn.append(
+            f"{len(saved)} of the long ticks ran Minecraft's world save (measured{period}), typically"
+            f" {ms_text(typical)}.{_save_reason(p, saved, churned >= CHURN_SHARE)}"
+        )
+    elif not measured and st and not p.client and (saves := save_rhythm(st)):
         every = (saves[-1] - saves[0]) / (len(saves) - 1)
-        churn = p.chunk_loads.chunks if p.chunk_loads else []
-        unloads = any(
-            KNOWN_CAUSES.get(cause, "").startswith("world save") for c in churn for cause, _ in c.unload_causes
+        warn.append(
+            f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from {span_text(saves[0])}):"
+            f" Minecraft's world save, every 900 ticks.{_save_reason(p, [], churned >= CHURN_SHARE)}"
         )
-        why = (
-            ' It unloads every chunk no player is near, and something loads them again (see Chunk loads: "unloads'
-            ' queued by WorldServer.saveAllChunks"); chunk loaders on those chunks stop that churn'
-            if unloads
-            else " Writing the changed chunks takes that long: a slow disk, many changed chunks, or a mod's save code"
-        )
-        when = (
-            f"{len(saves)} of the long ticks ran Minecraft's world save (measured; it runs every 900 ticks)."
-            if measured
-            else f"The long ticks come every {span_text(round(every))} ({len(saves)} times, from"
-            f" {span_text(saves[0])}): Minecraft's world save, every 900 ticks."
-        )
-        warn.append(when + why)
     if st and not p.client and (r := tick_rhythm(st)):
         ticks = round(r.every / 50)
         cause = (
@@ -3063,7 +3309,7 @@ def _findings(p: Profile, view: View | None) -> list[Finding]:
         most = ", ".join(f"{tile_type_text(x.name, p.class_sources)} {x.ticking}" for x in c.types[:3])
         where = f"{c.world} x {c.x * 16 + 8} z {c.z * 16 + 8}"
         note = forced_note(forced_lookup(p), c.world, c.x, c.z)
-        warn.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most}){note}")
+        info.append(f"{c.ticking} ticking tile entities in one chunk, {where} ({most}){note}")
     fc = p.forced
     if fc and fc.chunks >= FORCED_CHUNKS and fc.entries:
         e = fc.entries[0]  # expected on a GTNH server: a note, not a problem
